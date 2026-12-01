@@ -111,6 +111,43 @@ class TestCertificado(unittest.TestCase):
         self.assertEqual(achados[CNPJ_CN].caminho, self.pfx_a)                  # o vencido foi pulado
         self.assertEqual(achados[CNPJ_SAN].caminho, self.pfx_b)
 
+    def test_vencidos_e_senha_compartilhada(self):
+        """Senha igual para duas empresas (comum no escritório): cada .pfx é aberto uma vez e vai para o CNPJ de
+        DENTRO dele. Quem só tem certificado vencido aparece em `vencidos`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pasta = Path(tmp)
+            _pfx(pasta / 'x' / 'qualquer-nome.pfx', self.chave_b, self.cert_b)          # CNPJ_SAN, sem CNPJ no nome
+            chave_v, cert_v = _certificado(f'EMPRESA EXEMPLO:{CNPJ_CN}', dias_validade=300, inicio_ha_dias=400)
+            _pfx(pasta / CNPJ_CN / 'velho.pfx', chave_v, cert_v)                          # só vencido
+            ambiente = {f'NFSE_PFX_SENHA_{CNPJ_CN}': SENHA, f'NFSE_PFX_SENHA_{CNPJ_SAN}': SENHA}
+            vencidos = {}
+            with mock.patch.dict(os.environ, ambiente), \
+                    mock.patch.object(robo, 'ler_certificado', wraps=robo.ler_certificado) as ler:
+                achados = robo.certificados_por_cnpj(pasta, robo.SenhaDoAmbiente(), [CNPJ_CN, CNPJ_SAN], vencidos)
+            self.assertEqual(set(achados), {CNPJ_SAN})
+            self.assertEqual(set(vencidos), {CNPJ_CN})
+            self.assertEqual(ler.call_count, 2)                                    # uma abertura por .pfx
+
+    def test_escolhe_o_que_vence_por_ultimo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pasta = Path(tmp)
+            chave_1, cert_1 = _certificado(f'EMPRESA EXEMPLO:{CNPJ_CN}', dias_validade=100)
+            chave_2, cert_2 = _certificado(f'EMPRESA EXEMPLO:{CNPJ_CN}', dias_validade=500)
+            longo = _pfx(pasta / 'longo.pfx', chave_2, cert_2)
+            curto = _pfx(pasta / 'curto.pfx', chave_1, cert_1)
+            os.utime(curto, (time.time() + 60, time.time() + 60))                     # o curto é o mais recente
+            with mock.patch.dict(os.environ, {f'NFSE_PFX_SENHA_{CNPJ_CN}': SENHA}):
+                achados = robo.certificados_por_cnpj(pasta, robo.SenhaDoAmbiente(), [CNPJ_CN])
+            self.assertEqual(achados[CNPJ_CN].caminho, longo)
+
+    def test_situacao_do_certificado(self):
+        agora = dt.datetime(2026, 11, 30, tzinfo=dt.timezone.utc)
+        c = lambda dias: robo.CertificadoA1(Path('x.pfx'), CNPJ_CN, 'X', agora + dt.timedelta(days=dias))  # noqa: E731
+        self.assertEqual(robo.situacao_do_certificado(c(200), None, 30, agora), 'válido até 18/06/2027')
+        self.assertEqual(robo.situacao_do_certificado(c(10), None, 30, agora), 'vence em 10/12/2026 (10 dia(s)) — renovar')
+        self.assertEqual(robo.situacao_do_certificado(None, c(-5), 30, agora), 'VENCIDO em 25/11/2026 — renovar')
+        self.assertEqual(robo.situacao_do_certificado(None, None, 30, agora), 'não encontrado')
+
     def test_senha_do_ambiente(self):
         with mock.patch.dict(os.environ, {f'NFSE_PFX_SENHA_{CNPJ_CN}': 'abc'}):
             self.assertEqual(robo.SenhaDoAmbiente().senha('12.345.678/0001-95'), 'abc')   # formatado também vale

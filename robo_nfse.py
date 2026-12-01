@@ -116,6 +116,8 @@ class Config:
     smtp_host: str = os.environ.get('NFSE_SMTP_HOST', '')
     smtp_porta: int = int(os.environ.get('NFSE_SMTP_PORTA', '587') or 587)
     smtp_usuario: str = os.environ.get('NFSE_SMTP_USUARIO', '')
+    # campo novo vai por ÚLTIMO, para quem monta o Config por posição continuar com cada valor no lugar de antes
+    aviso_certificado_dias: int = 30                    # certificado que vence nesse prazo aparece como "renovar"
     # a senha do SMTP NÃO fica na configuração: é lida do ambiente na hora do envio (NFSE_SMTP_SENHA)
 
 
@@ -369,6 +371,7 @@ class ResultadoEmpresa:
     guia_emitida: bool = False
     erros: list = dataclasses.field(default_factory=list)
     notas: list = dataclasses.field(default_factory=list)   # [(Nota, situação)]
+    certificado: str = ''                               # "válido até …", "vence em … — renovar", "VENCIDO em …"
 
     def retido(self, papel: str) -> float:
         """Soma das retenções das notas ativas de um papel — o que a empresa recolhe (tomadas: só o que ela mesma
@@ -443,20 +446,62 @@ def ler_certificado(caminho: Path, senha: str) -> CertificadoA1:
     return CertificadoA1(caminho, cnpj, cn.split(':')[0], validade)
 
 
-def certificados_por_cnpj(pasta: Path, senhas: SenhaProvider, cnpjs: Iterable[str]) -> dict[str, CertificadoA1]:
-    """Varre a pasta de certificados (uma subpasta por cliente) e devolve o .pfx MAIS RECENTE e VÁLIDO de cada CNPJ."""
+def certificados_por_cnpj(pasta: Path, senhas: SenhaProvider, cnpjs: Iterable[str],
+                          vencidos: Optional[dict] = None) -> dict[str, CertificadoA1]:
+    """Varre a pasta de certificados (qualquer árvore de subpastas) e devolve, de cada CNPJ, o .pfx VÁLIDO que vence
+    por último. O CNPJ é sempre o de DENTRO do certificado; o caminho só serve para escolher a ORDEM das senhas a
+    tentar: primeiro a dos CNPJs cujos dígitos aparecem no nome do arquivo ou da pasta, e cada senha distinta uma vez
+    só. Com 150 clientes isso evita abrir cada .pfx com a senha de cada empresa (150 × 150 tentativas).
+    Em `vencidos` (opcional) ficam {CNPJ: CertificadoA1} dos que só têm certificado vencido — para o relatório
+    dizer "vencido em …" em vez de "sem certificado"."""
     desejados = {digitos(c) for c in cnpjs}
+    senha_de: dict[str, str] = {}
+    for cnpj in sorted(desejados):
+        with contextlib.suppress(LookupError):
+            senha_de[cnpj] = senhas.senha(cnpj)
+    agora = dt.datetime.now(dt.timezone.utc)
     achados: dict[str, CertificadoA1] = {}
+    ultimos_vencidos: dict[str, CertificadoA1] = {}
     for pfx in sorted(pasta.rglob('*.pfx'), key=lambda p: p.stat().st_mtime, reverse=True):
-        for cnpj in desejados - set(achados):
-            try:
-                cert = ler_certificado(pfx, senhas.senha(cnpj))
-            except Exception:                                          # senha de outro CNPJ: não é este
+        no_caminho = digitos(str(pfx.relative_to(pasta)))
+        ordem = sorted(senha_de, key=lambda c: (c not in no_caminho, c in achados, c))
+        tentadas: set[str] = set()
+        cert = None
+        for cnpj in ordem:
+            senha = senha_de[cnpj]
+            if senha in tentadas:
                 continue
-            if cert.cnpj == cnpj and cert.validade > dt.datetime.now(dt.timezone.utc):
-                achados[cnpj] = cert
+            tentadas.add(senha)
+            try:
+                cert = ler_certificado(pfx, senha)
                 break
+            except Exception:                                          # senha de outro CNPJ: tenta a próxima
+                continue
+        if cert is None or cert.cnpj not in desejados:
+            continue
+        if cert.validade <= agora:
+            atual = ultimos_vencidos.get(cert.cnpj)
+            if atual is None or cert.validade > atual.validade:
+                ultimos_vencidos[cert.cnpj] = cert
+        elif cert.cnpj not in achados or cert.validade > achados[cert.cnpj].validade:
+            achados[cert.cnpj] = cert
+    if vencidos is not None:
+        vencidos.update({c: v for c, v in ultimos_vencidos.items() if c not in achados})
     return achados
+
+
+def situacao_do_certificado(cert: Optional[CertificadoA1], vencido: Optional[CertificadoA1], aviso_dias: int,
+                            agora: Optional[dt.datetime] = None) -> str:
+    """Texto da coluna "Certificado A1" do relatório: válido, vencendo (renovar já) ou vencido."""
+    agora = agora or dt.datetime.now(dt.timezone.utc)
+    if cert is not None:
+        dias = (cert.validade - agora).days
+        if dias <= aviso_dias:
+            return f'vence em {cert.validade:%d/%m/%Y} ({dias} dia(s)) — renovar'
+        return f'válido até {cert.validade:%d/%m/%Y}'
+    if vencido is not None:
+        return f'VENCIDO em {vencido.validade:%d/%m/%Y} — renovar'
+    return 'não encontrado'
 
 
 @contextlib.contextmanager
@@ -516,6 +561,34 @@ def assinar_enveloped(xml: str, cert: CertificadoA1, senha: str) -> str:
 # =====================================================================================================================
 # 5. CLIENTES DOS WEB SERVICES (públicos e documentados)
 # =====================================================================================================================
+def erro_de_tls(e: BaseException) -> bool:
+    """Falha de TLS (certificado do cliente recusado, cadeia do servidor desconhecida): não é passageira."""
+    return any(c.__name__ in ('SSLError', 'SSLCertVerificationError') for c in type(e).__mro__)
+
+
+def retry_after(r) -> float:
+    """Segundos pedidos no Retry-After, em qualquer das duas formas da RFC 9110 (segundos ou data HTTP); 0 se não há."""
+    valor = ((getattr(r, 'headers', None) or {}).get('Retry-After') or '').strip()
+    if not valor:
+        return 0
+    if valor.isdigit():
+        return int(valor)
+    from email.utils import parsedate_to_datetime
+    try:
+        quando = parsedate_to_datetime(valor)
+    except (TypeError, ValueError):
+        return 0
+    if quando.tzinfo is None:
+        quando = quando.replace(tzinfo=dt.timezone.utc)
+    return max(0, (quando - dt.datetime.now(dt.timezone.utc)).total_seconds())
+
+
+def trecho_da_resposta(r, limite: int = 300) -> str:
+    """O começo do corpo de uma resposta de erro, numa linha só — é onde o serviço explica a recusa."""
+    texto = (getattr(r, 'text', None) or (getattr(r, 'content', b'') or b'').decode('utf-8', 'replace')).strip()
+    return re.sub(r'\s+', ' ', texto)[:limite] or '(sem corpo)'
+
+
 class ClienteSaoPaulo:
     """Nota Paulistana — ConsultaNFeRecebidas (notas que a empresa TOMOU) e ConsultaNFeEmitidas (que ela PRESTOU),
     por período. SOAP 1.1, pedido assinado, mTLS com o A1 da empresa. A mensagem é a mesma nas duas operações
@@ -547,10 +620,49 @@ class ClienteSaoPaulo:
         etree.SubElement(req, '{%s}MensagemXML' % self.NS).text = mensagem         # vai como TEXTO (escapado)
         return etree.tostring(env, xml_declaration=True, encoding='UTF-8')
 
+    BACKOFF = (10, 30, 60)                              # s entre as tentativas quando a prefeitura falha
+    REPETE = {408, 429, 502, 503, 504}                  # 500 só se repete quando NÃO é um SOAP Fault (ver abaixo)
+
     @classmethod
     def soapaction(cls, operacao: str) -> str:
         """'ConsultaNFeRecebidas' → http://www.prefeitura.sp.gov.br/nfe/ws/consultaNFeRecebidas (inicial minúscula)."""
         return f'{cls.NS}/ws/{operacao[0].lower()}{operacao[1:]}'
+
+    @staticmethod
+    def _soap_fault(conteudo: bytes) -> Optional[str]:
+        """O texto do SOAP Fault, se a resposta for um (SOAP 1.1 devolve Fault com HTTP 500)."""
+        with contextlib.suppress(Exception):
+            raiz = etree.fromstring(conteudo)
+            if grupo(raiz, 'Fault') is not None:
+                return local(raiz, 'faultstring') or 'SOAP Fault sem descrição'
+        return None
+
+    def _post(self, sess, corpo: bytes, operacao: str):
+        """POST com novas tentativas para o que é passageiro — queda de rede, timeout, 429, 502/503/504 e 500 que não
+        é SOAP Fault — com espera crescente e respeito ao Retry-After. Um SOAP Fault (pedido recusado pela
+        prefeitura) não melhora repetindo: vira erro na hora, com a descrição que ela mandou."""
+        headers = {'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': self.soapaction(operacao)}
+        for tentativa in range(len(self.BACKOFF) + 1):
+            try:
+                r = sess.post(self.ENDPOINT, data=corpo, timeout=240, headers=headers)
+                status = r.status_code
+            except Exception as e:
+                if erro_de_tls(e):                                       # certificado/cadeia: repetir não resolve
+                    raise RuntimeError(f'Nota Paulistana: falha de TLS (certificado ou cadeia): {e}') from e
+                r, status = None, f'rede: {type(e).__name__}'            # queda de rede / timeout = passageiro
+            if r is not None and status == 500:
+                fault = self._soap_fault(r.content)
+                if fault:
+                    raise RuntimeError(f'web service de SP recusou o pedido: {fault}')
+            if r is not None and status not in self.REPETE and status != 500:
+                if status >= 400:                                        # recusa definitiva: com o que SP explicou
+                    raise RuntimeError(f'web service de SP respondeu HTTP {status}: {trecho_da_resposta(r)}')
+                return r
+            if tentativa == len(self.BACKOFF):
+                raise RuntimeError(f'Nota Paulistana indisponível ({status}) depois de {tentativa + 1} tentativas')
+            espera = max(self.BACKOFF[tentativa], retry_after(r))
+            log.warning('Nota Paulistana respondeu %s — aguardando %ds antes de tentar de novo', status, espera)
+            time.sleep(espera)
 
     def consultar(self, cert: CertificadoA1, senha: str, comp: Competencia, papel: str = 'tomada') -> list[str]:
         operacao = self.OPERACOES[papel]
@@ -558,9 +670,7 @@ class ClienteSaoPaulo:
         with sessao_mtls(cert, senha) as sess:
             for pagina in range(1, 201):
                 pedido = assinar_enveloped(self._pedido(cert.cnpj, comp.inicio, comp.fim, pagina), cert, senha)
-                r = sess.post(self.ENDPOINT, data=self._envelope(pedido, operacao), timeout=240,
-                              headers={'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': self.soapaction(operacao)})
-                r.raise_for_status()
+                r = self._post(sess, self._envelope(pedido, operacao), operacao)
                 corpo = etree.fromstring(r.content)
                 retorno = grupo(corpo, 'RetornoXML')
                 if retorno is None or not (retorno.text or '').strip():
@@ -591,7 +701,8 @@ class ClienteNacional:
     LOTE = 50
     PAUSA = 3
     BACKOFF = (15, 30, 60, 120)
-    REPETE = {429, 502, 503, 504}
+    REPETE = {408, 429, 502, 503, 504}
+    MAX_CHAMADAS = 400                                  # teto de GETs por execução, novas tentativas incluídas
 
     @staticmethod
     def _decodifica(b64: str) -> str:
@@ -606,21 +717,21 @@ class ClienteNacional:
                  '' if ultimo_nsu else ' (primeira vez: percorre o histórico inteiro, pode demorar)')
         with sessao_mtls(cert, senha) as sess:
             tentativas = 0
-            for chamada in range(400):
+            for chamada in range(self.MAX_CHAMADAS):
                 if chamada:
                     time.sleep(self.PAUSA)
                 try:
                     r = sess.get(f'{self.BASE}/DFe/{nsu + 1}', params={'lote': 'true', 'cnpjConsulta': cert.cnpj},
                                  timeout=120)
                     status = r.status_code
-                except Exception as e:                                   # queda de rede = como um 5xx
-                    r, status = None, f'rede: {e}'
+                except Exception as e:
+                    if erro_de_tls(e):                                   # certificado/cadeia: repetir não resolve
+                        raise RuntimeError(f'Sistema Nacional: falha de TLS (certificado ou cadeia): {e}') from e
+                    r, status = None, f'rede: {e}'                       # queda de rede = como um 5xx
                 if r is None or status in self.REPETE:
                     if tentativas >= len(self.BACKOFF):
                         raise RuntimeError(f'ADN indisponível ({status}) — o que já veio está salvo; tente depois')
-                    espera = self.BACKOFF[tentativas]
-                    with contextlib.suppress(Exception):
-                        espera = max(espera, int(r.headers.get('Retry-After') or 0))
+                    espera = max(self.BACKOFF[tentativas], retry_after(r))
                     log.warning('Sistema Nacional respondeu %s — aguardando %ds antes de tentar de novo', status, espera)
                     time.sleep(espera)
                     tentativas += 1
@@ -642,6 +753,10 @@ class ClienteNacional:
                 log.info('Sistema Nacional: lote até o NSU %d, %d documento(s) até agora', nsu, len(docs))
                 if len(lote) < self.LOTE:
                     break
+            else:                                                        # parou no teto, sem ver o fim da fila
+                log.warning('Sistema Nacional: parei no limite de %d chamadas (NSU %d) sem chegar ao fim da fila — '
+                            'pode haver mais documentos; o que veio está salvo e a próxima execução continua deste '
+                            'ponto', self.MAX_CHAMADAS, nsu)
         return docs, nsu
 
 
@@ -774,13 +889,43 @@ def papel_de(nota: Nota, cnpj_empresa: str) -> str:
     return ''
 
 
+# Eventos da NFS-e nacional que tiram a nota de circulação. O grupo de detalhe do evento se chama "e" + código
+# (ex.: <e101101>) dentro de infPedReg. Os demais — confirmação ou rejeição do tomador/prestador/intermediário
+# (202201, 203202, 204203, 205204, 202205, 203206, 204207, 205208), pedido de análise fiscal (101103), indeferimento
+# (105105), bloqueio/desbloqueio por ofício (305102, 305103) — NÃO cancelam: a nota continua valendo.
+EVENTOS_QUE_CANCELAM = {
+    '101101': 'cancelamento',
+    '105102': 'cancelamento por substituição',
+    '105104': 'cancelamento deferido por análise fiscal',
+    '305101': 'cancelamento por ofício',
+}
+RE_CODIGO_EVENTO = re.compile(r'^e(\d{6})$')
+
+
+def codigo_do_evento(raiz) -> Optional[str]:
+    """O código de 6 dígitos do evento, pelo nome do grupo de detalhe (<e101101>…); None se o XML não o traz."""
+    for el in raiz.iter():
+        if isinstance(el.tag, str):
+            m = RE_CODIGO_EVENTO.match(etree.QName(el).localname)
+            if m:
+                return m.group(1)
+    return None
+
+
 def chaves_canceladas(docs: list[dict]) -> set[str]:
-    """Os EVENTOS de cancelamento chegam pela mesma distribuição: guardam a chave da nota cancelada."""
+    """Os EVENTOS chegam pela mesma distribuição. Só os de cancelamento (inclusive por substituição e por ofício)
+    marcam a nota como cancelada; uma confirmação ou rejeição do tomador, por exemplo, não. Evento sem o grupo de
+    detalhe (leiaute que não diz o código) continua sendo tratado como cancelamento, como antes: na dúvida, a nota
+    vai para Canceladas/ e aparece no relatório para o fiscal conferir — melhor que escriturar nota cancelada."""
     canceladas = set()
     for d in docs:
         if 'EVENTO' in d['tipo'].upper() or '<infPedReg' in d['xml'] or 'e101101' in d['xml']:
             with contextlib.suppress(Exception):
-                ch = local(etree.fromstring(d['xml'].encode('utf-8')), 'chNFSe')
+                raiz = etree.fromstring(d['xml'].encode('utf-8'))
+                codigo = codigo_do_evento(raiz)
+                if codigo is not None and codigo not in EVENTOS_QUE_CANCELAM:
+                    continue
+                ch = local(raiz, 'chNFSe')
                 if ch:
                     canceladas.add(ch)
     return canceladas
@@ -1065,7 +1210,7 @@ def exportar_para_sistema_contabil(portal: PortalMunicipal, empresa: Empresa, co
 # =====================================================================================================================
 COLUNAS_EMPRESAS = ['Código', 'Empresa', 'CNPJ', 'Extraídas', 'Tomadas', 'Prestadas', 'Fora do município',
                     'Escrituradas agora', 'Já escrituradas', 'Guia ISS', 'Retido nas tomadas', 'Retido nas prestadas',
-                    'Pendências']
+                    'Pendências', 'Certificado A1']
 COLUNAS_NOTAS = ['Código', 'Papel', 'Fonte', 'Nº', 'Emissão', 'Prestador', 'CNPJ prestador', 'Tomador', 'CNPJ tomador',
                  'Município (IBGE)', 'Valor', 'Alíquota %', 'ISS', 'ISS retido', 'INSS retido', 'IRRF retido',
                  'PIS retido', 'COFINS retido', 'CSLL retida', 'CSRF retida', 'Total retido', 'Valor líquido',
@@ -1091,7 +1236,7 @@ def gerar_relatorio(resultados: list[ResultadoEmpresa], comp: Competencia, desti
         e = r.empresa
         emp.append([e.codigo, e.razao, e.cnpj, r.extraidas, r.tomadas, r.prestadas, r.fora_do_municipio,
                     r.escrituradas, r.ja_escrituradas, 'sim' if r.guia_emitida else '',
-                    r.retido('tomada'), r.retido('prestada'), ' | '.join(r.erros)])
+                    r.retido('tomada'), r.retido('prestada'), ' | '.join(r.erros), r.certificado])
         for n, situacao in r.notas:
             t = n.retencoes
             notas.append([e.codigo, n.papel, n.fonte, n.numero, n.emissao.strftime('%d/%m/%Y') if n.emissao else '',
@@ -1240,10 +1385,10 @@ def situacao_da_prestada(n: Nota) -> str:
 def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: SenhaProvider,
              certificados: dict[str, CertificadoA1], portal: Optional[PortalMunicipal], fontes: dict,
              extrator: Optional[Callable[[Empresa], list[Nota]]] = None,
-             resultados: Optional[list] = None) -> list[Path]:
+             resultados: Optional[list] = None, vencidos: Optional[dict] = None) -> list[Path]:
     """Roda o processo inteiro para a lista de empresas e devolve os relatórios gerados (um por responsável).
     Quem quiser o detalhe (a interface local, por exemplo) passa uma lista em `resultados`: ela é preenchida
-    com um ResultadoEmpresa por empresa."""
+    com um ResultadoEmpresa por empresa. `vencidos` é o que `certificados_por_cnpj` achou só vencido."""
     estado = EstadoRobo(cfg.pasta_estado)
     progresso = Progresso(len(empresas))
     if resultados is None:
@@ -1253,6 +1398,11 @@ def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: Se
             time.sleep(cfg.pausa_entre_empresas)
         res = ResultadoEmpresa(empresa)
         resultados.append(res)
+        cert, vencido = certificados.get(empresa.cnpj), (vencidos or {}).get(empresa.cnpj)
+        if cert or vencido or not extrator:                            # com extrator próprio (demo) não há certificado
+            res.certificado = situacao_do_certificado(cert, vencido, cfg.aviso_certificado_dias)
+            if 'renovar' in res.certificado:
+                log.warning('   %s: certificado A1 %s', empresa.razao, res.certificado)
         try:
             empresa.pasta = empresa.pasta or cfg.pasta_saida / nome_seguro(f'{empresa.codigo} - {empresa.razao}')
             pasta_comp = pasta_da_competencia(empresa.pasta, comp)
@@ -1458,11 +1608,12 @@ def main(argv=None):
     comp = Competencia.de_texto(a.competencia) if a.competencia else Competencia.anterior_a(dt.date.today())
     empresas = [e for e in carregar_empresas(a.empresas) if not a.responsavel or e.responsavel == a.responsavel]
     senhas = SenhaDoAmbiente()
-    certs = certificados_por_cnpj(a.certificados, senhas, [e.cnpj for e in empresas])
+    vencidos: dict = {}
+    certs = certificados_por_cnpj(a.certificados, senhas, [e.cnpj for e in empresas], vencidos)
     cfg = Config(pasta_saida=a.saida, pasta_estado=a.saida / '_estado', papeis=papeis_de(a.so))
     fontes = {'SP': ClienteSaoPaulo(), 'Nacional': ClienteNacional()}
     # sem um PortalMunicipal real configurado, o robô extrai, organiza, classifica e relata — e lista o que escriturar
-    for r in executar(cfg, comp, empresas, senhas, certs, portal=None, fontes=fontes):
+    for r in executar(cfg, comp, empresas, senhas, certs, portal=None, fontes=fontes, vencidos=vencidos):
         log.info('relatório: %s', r)
         enviar_por_email(cfg, os.environ.get('NFSE_EMAIL_PARA', ''), r, comp)
 

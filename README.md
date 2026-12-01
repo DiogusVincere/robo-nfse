@@ -73,7 +73,9 @@ que a empresa recolhe; nas prestadas, o que os clientes retiveram e ela abate.
   arquivo. A chave privada só existe em PEM temporário durante a sessão mTLS e é apagada ao sair do contexto. Senhas
   vêm de um provedor configurável (variável de ambiente, cofre), nunca do código.
 - **Gentileza com os serviços públicos.** Pausa entre chamadas e entre empresas, backoff em 429/5xx, respeito ao
-  `Retry-After`, paginação até acabar.
+  `Retry-After`, paginação até acabar. Nas duas fontes: o que é passageiro (queda de rede, timeout, 429, 502/503/504)
+  é repetido com espera crescente; o que é recusa definitiva (um SOAP Fault da prefeitura, um 403) vira erro na hora,
+  com a descrição que o serviço mandou.
 - **Travas antes de gravar.** O formulário é preenchido e **lido de volta** antes de confirmar: o número do documento
   tem de ser o da nota e o ISS que o portal calculou tem de bater com valor × alíquota (tolerância de R$ 0,01). Isso
   pega, por exemplo, a alíquota padrão do portal que não foi trocada pela da nota. O que não passa é descartado e
@@ -206,8 +208,14 @@ ignorados.
 ```
 
 **Pasta de certificados:** qualquer árvore de subpastas com arquivos `.pfx`. O robô abre cada um com a senha do
-ambiente, lê o CNPJ de dentro do certificado e usa, para cada empresa, o **mais recente ainda válido**. O nome do
-arquivo ou da pasta não é levado em conta.
+ambiente, lê o CNPJ de dentro do certificado e usa, para cada empresa, o **válido que vence por último**. O nome do
+arquivo ou da pasta nunca decide de quem é o certificado; ele só define a ordem das senhas a tentar (primeiro a do
+CNPJ que aparece no caminho, cada senha distinta uma vez só), o que evita abrir cada `.pfx` com a senha de cada
+empresa quando a carteira é grande.
+
+A aba **Empresas** do relatório tem a coluna **Certificado A1**: "válido até …", "vence em … (N dias) — renovar"
+(prazo em `Config.aviso_certificado_dias`, padrão 30) ou "VENCIDO em … — renovar", quando só há certificado vencido
+na pasta. Certificado vencendo também sai como aviso no log da execução.
 
 **Município do portal:** `Config.municipio_escrituracao_ibge` (padrão `3509502` no código) é o município do portal
 de escrituração. Só empresas desse município têm as tomadas de fora escrituradas; as outras recebem no relatório a
@@ -285,19 +293,20 @@ certificado A1 da empresa (mTLS) — hoje não existe acesso por procuração do
 python -m unittest discover -s tests -v
 ```
 
-112 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
+137 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
 
 | Arquivo | Cobre |
 |---|---|
+| `test_clientes.py` | Novas tentativas da Nota Paulistana (rede, 408, 429/5xx, `Retry-After` em segundos ou data HTTP, SOAP Fault e 403 sem repetir e com o corpo da recusa, erro de TLS sem esperar, desistência), `Config` montado por posição e o aviso do Nacional quando para no teto de chamadas com documentos pendentes |
 | `test_utilitarios.py` | `Competencia` (os três formatos de texto, mês anterior, fim de fevereiro, pasta), `para_float` (pt-BR e en), `nome_seguro`, `digitos`, `local`/`grupo`, `cnpj_ficticio` (dígitos verificadores) |
-| `test_leitura_xml.py` | `nota_de_sp` e `nota_nacional` com XMLs sintéticos (alíquota 0.05 → 5%, `dhProc` antes de `dhEmi`, chave pelo `Id` NFS…, papel pelo CNPJ da empresa, prestador em `infDPS/prest` quando `tpEmit` é 2 ou 3); **as retenções**: SP antes e depois de 14/05/2026, Nacional com os códigos 0–9 do `tpRetPisCofins` (soma pela NT 007, um tributo só, regra antiga, só CSLL), ISS pelo intermediário, `vTotalRet` divergente vira "conferir", `vLiq`; `Nota.__post_init__`; `chaves_canceladas`, `renumerar_xml`, montagem do pedido SOAP e dos envelopes das duas operações, decodificação base64/gzip |
+| `test_leitura_xml.py` | `nota_de_sp` e `nota_nacional` com XMLs sintéticos (alíquota 0.05 → 5%, `dhProc` antes de `dhEmi`, chave pelo `Id` NFS…, papel pelo CNPJ da empresa, prestador em `infDPS/prest` quando `tpEmit` é 2 ou 3); **as retenções**: SP antes e depois de 14/05/2026, Nacional com os códigos 0–9 do `tpRetPisCofins` (soma pela NT 007, um tributo só, regra antiga, só CSLL), ISS pelo intermediário, `vTotalRet` divergente vira "conferir", `vLiq`; `Nota.__post_init__`; `chaves_canceladas` (só os eventos 101101, 105102, 105104 e 305101 cancelam; confirmação e rejeição não), `renumerar_xml`, montagem do pedido SOAP e dos envelopes das duas operações, decodificação base64/gzip |
 | `test_classificacao.py` | `classificar` (do município × fora × canceladas; dedup entre fontes com preferência pela Nacional) e `conferir_antes_de_gravar` (número diferente, ISS fora da tolerância, ok) |
 | `test_estado.py` | `EstadoRobo` (NSU monotônico, ledger, arquivar/arquivadas, gravação atômica), `pasta_da_competencia` reaproveitando `09.2026`/`092026`/`09 2026`, `salvar_xmls` em `Tomados/` e `Prestados/` (prestada pelo nome do tomador, ou pelo CNPJ quando não há nome) |
 | `test_relatorio.py` | `gerar_relatorio` (três abas; confere cabeçalhos, a linha de uma tomada e de uma prestada com retenções, e a aba Retenções), espelho em PDF com e sem reportlab, e-mail sem configuração não envia, `Progresso`, `papeis_de` |
 | `test_escrituracao.py` | `extrair_empresa` com um Nacional de mentira (papel não pedido vai para o arquivo do estado e volta quando é pedido; outra competência idem); `PortalSimulado` + `escriturar_empresa`: a trava barra o "defeito" 1 em 7, sessão perdida é renovada (e vira pendência quando nunca volta), ledger e consulta ao portal impedem duplicar, guia só com ISS retido, gravação não confirmada vira aviso; exportação renumerada; `executar` sem portal (tomadas e prestadas, dedup das prestadas, retido nas prestadas), com falha isolada e com empresa de outro município |
 | `test_demonstracao.py` | `demonstracao()` três vezes na mesma pasta com portal de semente fixa (2ª: só as barradas são gravadas, o resto "já escriturada"; 3ª: zero gravações), a demonstração como ela é, `main --demo`, `carregar_empresas` com o arquivo de exemplo |
 | `test_interface.py` | A interface local de verdade, pela rede local: página com o token, API sem token = 403, conferência do certificado (ok, senha errada, arquivo inválido, nada fica no disco), validações da busca (inclusive `papeis`), busca simulada com zip, busca "real" com fontes falsas (uma tomada de SP, uma tomada e uma **prestada** do Nacional com INSS, IRRF e CSRF; totais, retenções no JSON, nomes dos arquivos no zip, saída persistente, segunda busca incremental e terceira só com tomadas), 409 para busca concorrente, `/api/encerrar` e a migração da pasta `RoboNFSeTomados` → `RoboNFSe` subpasta a subpasta |
-| `test_certificado.py` | Certificados autoassinados gerados no teste pela `cryptography` (RSA 2048, PFX em memória): `assinar_enveloped` (estrutura `Signature/SignedInfo/Reference URI=""`, `DigestValue` = SHA-1 do C14N do documento sem a assinatura, assinatura verificada com a chave pública, adulteração detectada), `ler_certificado` pelo CN e pelo `otherName` ICP-Brasil, `certificados_por_cnpj` pulando o vencido, `sessao_mtls` criando e apagando os PEM |
+| `test_certificado.py` | Certificados autoassinados gerados no teste pela `cryptography` (RSA 2048, PFX em memória): `assinar_enveloped` (estrutura `Signature/SignedInfo/Reference URI=""`, `DigestValue` = SHA-1 do C14N do documento sem a assinatura, assinatura verificada com a chave pública, adulteração detectada), `ler_certificado` pelo CN e pelo `otherName` ICP-Brasil, `certificados_por_cnpj` pulando o vencido, escolhendo o que vence por último, abrindo cada `.pfx` uma vez com senha compartilhada e devolvendo os só vencidos; `situacao_do_certificado`, `sessao_mtls` criando e apagando os PEM |
 
 O workflow [`testes.yml`](.github/workflows/testes.yml) roda a suíte em Python 3.12 e 3.13 (Ubuntu), depois a
 demonstração duas vezes e confere os dois relatórios.
@@ -314,8 +323,6 @@ demonstração duas vezes e confere os dois relatórios.
 - **PIS/COFINS/CSLL na Nota Paulistana depois de 14/05/2026.** O XML que o web service devolve traz a soma em
   `ValorCSLL`, sem dizer quais contribuições a compõem; o robô registra a soma como CSRF (PIS+COFINS+CSLL).
 - **RSA-SHA1** na assinatura XML é exigência do web service da Prefeitura de São Paulo, não uma escolha.
-- **Sem *retries* no SOAP**: o cliente de SP levanta o erro na primeira falha HTTP (o cliente Nacional tem backoff).
-  No orquestrador, a falha fica isolada na empresa.
 - O espelho em PDF depende do `reportlab` (opcional); sem ele, só o XML é salvo.
 - O CNPJ em `empresas.json` precisa vir só com dígitos: é comparado como texto com o CNPJ lido dos XML.
 
