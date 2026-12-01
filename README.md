@@ -73,7 +73,9 @@ que a empresa recolhe; nas prestadas, o que os clientes retiveram e ela abate.
   arquivo. A chave privada só existe em PEM temporário durante a sessão mTLS e é apagada ao sair do contexto. Senhas
   vêm de um provedor configurável (variável de ambiente, cofre), nunca do código.
 - **Gentileza com os serviços públicos.** Pausa entre chamadas e entre empresas, backoff em 429/5xx, respeito ao
-  `Retry-After`, paginação até acabar.
+  `Retry-After`, paginação até acabar. Nas duas fontes: o que é passageiro (queda de rede, timeout, 429, 502/503/504)
+  é repetido com espera crescente; o que é recusa definitiva (um SOAP Fault da prefeitura, um 403) vira erro na hora,
+  com a descrição que o serviço mandou.
 - **Travas antes de gravar.** O formulário é preenchido e **lido de volta** antes de confirmar: o número do documento
   tem de ser o da nota e o ISS que o portal calculou tem de bater com valor × alíquota (tolerância de R$ 0,01). Isso
   pega, por exemplo, a alíquota padrão do portal que não foi trocada pela da nota. O que não passa é descartado e
@@ -314,8 +316,6 @@ demonstração duas vezes e confere os dois relatórios.
 - **PIS/COFINS/CSLL na Nota Paulistana depois de 14/05/2026.** O XML que o web service devolve traz a soma em
   `ValorCSLL`, sem dizer quais contribuições a compõem; o robô registra a soma como CSRF (PIS+COFINS+CSLL).
 - **RSA-SHA1** na assinatura XML é exigência do web service da Prefeitura de São Paulo, não uma escolha.
-- **Sem *retries* no SOAP**: o cliente de SP levanta o erro na primeira falha HTTP (o cliente Nacional tem backoff).
-  No orquestrador, a falha fica isolada na empresa.
 - O espelho em PDF depende do `reportlab` (opcional); sem ele, só o XML é salvo.
 - O CNPJ em `empresas.json` precisa vir só com dígitos: é comparado como texto com o CNPJ lido dos XML.
 

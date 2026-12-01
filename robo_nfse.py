@@ -547,10 +547,48 @@ class ClienteSaoPaulo:
         etree.SubElement(req, '{%s}MensagemXML' % self.NS).text = mensagem         # vai como TEXTO (escapado)
         return etree.tostring(env, xml_declaration=True, encoding='UTF-8')
 
+    BACKOFF = (10, 30, 60)                              # s entre as tentativas quando a prefeitura falha
+    REPETE = {429, 502, 503, 504}                       # 500 só se repete quando NÃO é um SOAP Fault (ver abaixo)
+
     @classmethod
     def soapaction(cls, operacao: str) -> str:
         """'ConsultaNFeRecebidas' → http://www.prefeitura.sp.gov.br/nfe/ws/consultaNFeRecebidas (inicial minúscula)."""
         return f'{cls.NS}/ws/{operacao[0].lower()}{operacao[1:]}'
+
+    @staticmethod
+    def _soap_fault(conteudo: bytes) -> Optional[str]:
+        """O texto do SOAP Fault, se a resposta for um (SOAP 1.1 devolve Fault com HTTP 500)."""
+        with contextlib.suppress(Exception):
+            raiz = etree.fromstring(conteudo)
+            if grupo(raiz, 'Fault') is not None:
+                return local(raiz, 'faultstring') or 'SOAP Fault sem descrição'
+        return None
+
+    def _post(self, sess, corpo: bytes, operacao: str):
+        """POST com novas tentativas para o que é passageiro — queda de rede, timeout, 429, 502/503/504 e 500 que não
+        é SOAP Fault — com espera crescente e respeito ao Retry-After. Um SOAP Fault (pedido recusado pela
+        prefeitura) não melhora repetindo: vira erro na hora, com a descrição que ela mandou."""
+        headers = {'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': self.soapaction(operacao)}
+        for tentativa in range(len(self.BACKOFF) + 1):
+            try:
+                r = sess.post(self.ENDPOINT, data=corpo, timeout=240, headers=headers)
+                status = r.status_code
+            except Exception as e:                                       # queda de rede / timeout = passageiro
+                r, status = None, f'rede: {type(e).__name__}'
+            if r is not None and status == 500:
+                fault = self._soap_fault(r.content)
+                if fault:
+                    raise RuntimeError(f'web service de SP recusou o pedido: {fault}')
+            if r is not None and status not in self.REPETE and status != 500:
+                r.raise_for_status()
+                return r
+            if tentativa == len(self.BACKOFF):
+                raise RuntimeError(f'Nota Paulistana indisponível ({status}) depois de {tentativa + 1} tentativas')
+            espera = self.BACKOFF[tentativa]
+            with contextlib.suppress(Exception):
+                espera = max(espera, int(r.headers.get('Retry-After') or 0))
+            log.warning('Nota Paulistana respondeu %s — aguardando %ds antes de tentar de novo', status, espera)
+            time.sleep(espera)
 
     def consultar(self, cert: CertificadoA1, senha: str, comp: Competencia, papel: str = 'tomada') -> list[str]:
         operacao = self.OPERACOES[papel]
@@ -558,9 +596,7 @@ class ClienteSaoPaulo:
         with sessao_mtls(cert, senha) as sess:
             for pagina in range(1, 201):
                 pedido = assinar_enveloped(self._pedido(cert.cnpj, comp.inicio, comp.fim, pagina), cert, senha)
-                r = sess.post(self.ENDPOINT, data=self._envelope(pedido, operacao), timeout=240,
-                              headers={'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': self.soapaction(operacao)})
-                r.raise_for_status()
+                r = self._post(sess, self._envelope(pedido, operacao), operacao)
                 corpo = etree.fromstring(r.content)
                 retorno = grupo(corpo, 'RetornoXML')
                 if retorno is None or not (retorno.text or '').strip():
