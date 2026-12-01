@@ -390,6 +390,26 @@ class TestChavesCanceladas(unittest.TestCase):
         self.assertEqual(robo.chaves_canceladas(docs), {ch1, ch3})
         self.assertEqual(robo.chaves_canceladas([]), set())
 
+    @staticmethod
+    def _evento(chave: str, codigo: str) -> dict:
+        xml = (f'<evento xmlns="http://www.sped.fazenda.gov.br/nfse"><infEvento><pedRegEvento><infPedReg>'
+               f'<chNFSe>{chave}</chNFSe><nPedRegEvento>1</nPedRegEvento>'
+               f'<e{codigo}><xDesc>evento {codigo}</xDesc></e{codigo}></infPedReg></pedRegEvento></infEvento></evento>')
+        return {'tipo': 'EVENTO', 'xml': xml}
+
+    def test_so_eventos_de_cancelamento_cancelam(self):
+        """Confirmação ou rejeição do tomador chegam como evento, mas a nota continua valendo."""
+        chaves = {c: CHAVE_NACIONAL[:-2] + f'{i:02d}' for i, c in enumerate(
+            ['101101', '105102', '105104', '305101', '203202', '203206', '202201', '205204', '101103', '305102'])}
+        docs = [self._evento(ch, codigo) for codigo, ch in chaves.items()]
+        esperadas = {chaves[c] for c in ('101101', '105102', '105104', '305101')}
+        self.assertEqual(robo.chaves_canceladas(docs), esperadas)
+
+    def test_codigo_do_evento(self):
+        raiz = etree.fromstring(self._evento(CHAVE_NACIONAL, '105102')['xml'].encode())
+        self.assertEqual(robo.codigo_do_evento(raiz), '105102')
+        self.assertIsNone(robo.codigo_do_evento(etree.fromstring(b'<evento><infPedReg/></evento>')))
+
 
 class TestRenumerarXml(unittest.TestCase):
     def test_troca_o_sequencial_pelo_numero_real(self):

@@ -774,13 +774,43 @@ def papel_de(nota: Nota, cnpj_empresa: str) -> str:
     return ''
 
 
+# Eventos da NFS-e nacional que tiram a nota de circulação. O grupo de detalhe do evento se chama "e" + código
+# (ex.: <e101101>) dentro de infPedReg. Os demais — confirmação ou rejeição do tomador/prestador/intermediário
+# (202201, 203202, 204203, 205204, 202205, 203206, 204207, 205208), pedido de análise fiscal (101103), indeferimento
+# (105105), bloqueio/desbloqueio por ofício (305102, 305103) — NÃO cancelam: a nota continua valendo.
+EVENTOS_QUE_CANCELAM = {
+    '101101': 'cancelamento',
+    '105102': 'cancelamento por substituição',
+    '105104': 'cancelamento deferido por análise fiscal',
+    '305101': 'cancelamento por ofício',
+}
+RE_CODIGO_EVENTO = re.compile(r'^e(\d{6})$')
+
+
+def codigo_do_evento(raiz) -> Optional[str]:
+    """O código de 6 dígitos do evento, pelo nome do grupo de detalhe (<e101101>…); None se o XML não o traz."""
+    for el in raiz.iter():
+        if isinstance(el.tag, str):
+            m = RE_CODIGO_EVENTO.match(etree.QName(el).localname)
+            if m:
+                return m.group(1)
+    return None
+
+
 def chaves_canceladas(docs: list[dict]) -> set[str]:
-    """Os EVENTOS de cancelamento chegam pela mesma distribuição: guardam a chave da nota cancelada."""
+    """Os EVENTOS chegam pela mesma distribuição. Só os de cancelamento (inclusive por substituição e por ofício)
+    marcam a nota como cancelada; uma confirmação ou rejeição do tomador, por exemplo, não. Evento sem o grupo de
+    detalhe (leiaute que não diz o código) continua sendo tratado como cancelamento, como antes: na dúvida, a nota
+    vai para Canceladas/ e aparece no relatório para o fiscal conferir — melhor que escriturar nota cancelada."""
     canceladas = set()
     for d in docs:
         if 'EVENTO' in d['tipo'].upper() or '<infPedReg' in d['xml'] or 'e101101' in d['xml']:
             with contextlib.suppress(Exception):
-                ch = local(etree.fromstring(d['xml'].encode('utf-8')), 'chNFSe')
+                raiz = etree.fromstring(d['xml'].encode('utf-8'))
+                codigo = codigo_do_evento(raiz)
+                if codigo is not None and codigo not in EVENTOS_QUE_CANCELAM:
+                    continue
+                ch = local(raiz, 'chNFSe')
                 if ch:
                     canceladas.add(ch)
     return canceladas
