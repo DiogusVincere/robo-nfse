@@ -672,6 +672,7 @@ class ClienteNacional:
     PAUSA = 3
     BACKOFF = (15, 30, 60, 120)
     REPETE = {429, 502, 503, 504}
+    MAX_CHAMADAS = 400                                  # teto por execução (400 × 50 = 20 mil documentos)
 
     @staticmethod
     def _decodifica(b64: str) -> str:
@@ -686,7 +687,7 @@ class ClienteNacional:
                  '' if ultimo_nsu else ' (primeira vez: percorre o histórico inteiro, pode demorar)')
         with sessao_mtls(cert, senha) as sess:
             tentativas = 0
-            for chamada in range(400):
+            for chamada in range(self.MAX_CHAMADAS):
                 if chamada:
                     time.sleep(self.PAUSA)
                 try:
@@ -722,6 +723,9 @@ class ClienteNacional:
                 log.info('Sistema Nacional: lote até o NSU %d, %d documento(s) até agora', nsu, len(docs))
                 if len(lote) < self.LOTE:
                     break
+            else:                                                        # parou no teto, não no fim da fila
+                log.warning('Sistema Nacional: parei no limite de %d chamadas (NSU %d) e ainda há documentos — o que '
+                            'veio está salvo; a próxima execução continua deste ponto', self.MAX_CHAMADAS, nsu)
         return docs, nsu
 
 

@@ -75,5 +75,38 @@ class TestRetentativasSaoPaulo(unittest.TestCase):
         dormir.assert_not_called()
 
 
+class _RespostaJson(_Resposta):
+    def __init__(self, corpo, status=200):
+        super().__init__(status)
+        self._corpo = corpo
+
+    def json(self):
+        return self._corpo
+
+
+class _SessaoNacional:
+    """Sempre devolve um lote cheio (50 documentos) a partir do NSU pedido: a fila nunca acaba."""
+
+    def get(self, url, **_kw):
+        inicio = int(url.rsplit('/', 1)[1])
+        return _RespostaJson({'LoteDFe': [{'NSU': inicio + i, 'ChaveAcesso': f'CH{inicio + i}', 'TipoDocumento': 'NFSE',
+                                           'ArquivoXml': 'PE5GU2UvPg=='} for i in range(50)]})
+
+
+@mock.patch.object(robo.time, 'sleep')
+class TestLimiteNacional(unittest.TestCase):
+    def test_avisa_quando_para_no_teto_com_documentos_pendentes(self, _dormir):
+        cliente = robo.ClienteNacional()
+        cliente.MAX_CHAMADAS = 2
+        cert = robo.CertificadoA1(None, suporte.CNPJ_A, 'X', None)
+        sessao = mock.MagicMock()
+        sessao.__enter__.return_value = _SessaoNacional()
+        with mock.patch.object(robo, 'sessao_mtls', return_value=sessao), \
+                self.assertLogs(robo.log, 'WARNING') as logs:
+            docs, ultimo = cliente.distribuir(cert, 'x', 0)
+        self.assertEqual((len(docs), ultimo), (100, 100))
+        self.assertIn('limite de 2 chamadas', '\n'.join(logs.output))
+
+
 if __name__ == '__main__':
     unittest.main()
