@@ -293,11 +293,11 @@ certificado A1 da empresa (mTLS) — hoje não existe acesso por procuração do
 python -m unittest discover -s tests -v
 ```
 
-131 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
+137 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
 
 | Arquivo | Cobre |
 |---|---|
-| `test_clientes.py` | Novas tentativas da Nota Paulistana (rede, 429/5xx, `Retry-After`, SOAP Fault e 403 sem repetir, desistência) e o aviso do Nacional quando para no teto de chamadas com documentos pendentes |
+| `test_clientes.py` | Novas tentativas da Nota Paulistana (rede, 408, 429/5xx, `Retry-After` em segundos ou data HTTP, SOAP Fault e 403 sem repetir e com o corpo da recusa, erro de TLS sem esperar, desistência), `Config` montado por posição e o aviso do Nacional quando para no teto de chamadas com documentos pendentes |
 | `test_utilitarios.py` | `Competencia` (os três formatos de texto, mês anterior, fim de fevereiro, pasta), `para_float` (pt-BR e en), `nome_seguro`, `digitos`, `local`/`grupo`, `cnpj_ficticio` (dígitos verificadores) |
 | `test_leitura_xml.py` | `nota_de_sp` e `nota_nacional` com XMLs sintéticos (alíquota 0.05 → 5%, `dhProc` antes de `dhEmi`, chave pelo `Id` NFS…, papel pelo CNPJ da empresa, prestador em `infDPS/prest` quando `tpEmit` é 2 ou 3); **as retenções**: SP antes e depois de 14/05/2026, Nacional com os códigos 0–9 do `tpRetPisCofins` (soma pela NT 007, um tributo só, regra antiga, só CSLL), ISS pelo intermediário, `vTotalRet` divergente vira "conferir", `vLiq`; `Nota.__post_init__`; `chaves_canceladas` (só os eventos 101101, 105102, 105104 e 305101 cancelam; confirmação e rejeição não), `renumerar_xml`, montagem do pedido SOAP e dos envelopes das duas operações, decodificação base64/gzip |
 | `test_classificacao.py` | `classificar` (do município × fora × canceladas; dedup entre fontes com preferência pela Nacional) e `conferir_antes_de_gravar` (número diferente, ISS fora da tolerância, ok) |

@@ -75,6 +75,59 @@ class TestRetentativasSaoPaulo(unittest.TestCase):
         dormir.assert_not_called()
 
 
+class SSLError(ConnectionError):
+    """Como requests.exceptions.SSLError (que também é um ConnectionError)."""
+
+
+@mock.patch.object(robo.time, 'sleep')
+class TestRevisao(unittest.TestCase):
+    def test_408_e_repetido(self, dormir):
+        sess = _Sessao([_Resposta(408), _Resposta(200)])
+        self.assertEqual(robo.ClienteSaoPaulo()._post(sess, b'<x/>', 'ConsultaNFeRecebidas').status_code, 200)
+        self.assertEqual(sess.posts, 2)
+
+    def test_tls_falha_na_hora(self, dormir):
+        sess = _Sessao([SSLError('certificate verify failed'), _Resposta(200)])
+        with self.assertRaises(RuntimeError) as cm:
+            robo.ClienteSaoPaulo()._post(sess, b'<x/>', 'ConsultaNFeRecebidas')
+        self.assertIn('TLS', str(cm.exception))
+        self.assertEqual(sess.posts, 1)
+        dormir.assert_not_called()
+
+    def test_recusa_definitiva_traz_o_corpo(self, dormir):
+        sess = _Sessao([_Resposta(403, b'<erro>Certificado sem\n permissao</erro>')])
+        with self.assertRaises(RuntimeError) as cm:
+            robo.ClienteSaoPaulo()._post(sess, b'<x/>', 'ConsultaNFeRecebidas')
+        self.assertIn('HTTP 403: <erro>Certificado sem permissao</erro>', str(cm.exception))
+
+    def test_retry_after_como_data_http(self, dormir):
+        from email.utils import format_datetime
+        import datetime as dt
+        daqui_a_90 = format_datetime(dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=90), usegmt=True)
+        sess = _Sessao([_Resposta(503, headers={'Retry-After': daqui_a_90}), _Resposta(200)])
+        robo.ClienteSaoPaulo()._post(sess, b'<x/>', 'ConsultaNFeRecebidas')
+        self.assertTrue(85 <= dormir.call_args.args[0] <= 90, dormir.call_args)
+        self.assertEqual(robo.retry_after(_Resposta(headers={'Retry-After': 'lixo'})), 0)
+        self.assertEqual(robo.retry_after(None), 0)
+
+    def test_tls_no_nacional_falha_na_hora(self, dormir):
+        class SessaoTLS:
+            def get(self, *_a, **_kw):
+                raise SSLError('handshake failure')
+        sessao = mock.MagicMock()
+        sessao.__enter__.return_value = SessaoTLS()
+        cert = robo.CertificadoA1(None, suporte.CNPJ_A, 'X', None)
+        with mock.patch.object(robo, 'sessao_mtls', return_value=sessao), self.assertRaises(RuntimeError) as cm:
+            robo.ClienteNacional().distribuir(cert, 'x', 0)
+        self.assertIn('TLS', str(cm.exception))
+        dormir.assert_not_called()
+
+    def test_config_por_posicao_mantem_papeis(self, dormir):
+        from pathlib import Path
+        cfg = robo.Config(Path('s'), Path('e'), '3509502', 2.0, 0.01, ('tomada',))
+        self.assertEqual((cfg.papeis, cfg.aviso_certificado_dias), (('tomada',), 30))
+
+
 class _RespostaJson(_Resposta):
     def __init__(self, corpo, status=200):
         super().__init__(status)

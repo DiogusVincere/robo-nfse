@@ -112,11 +112,12 @@ class Config:
     municipio_escrituracao_ibge: str = '3509502'        # código IBGE do município do portal de escrituração (CONFIGURÁVEL)
     pausa_entre_empresas: float = 2.0                   # gentileza com os web services
     tolerancia_iss: float = 0.01                        # R$ — diferença aceita entre ISS do portal e o calculado
-    aviso_certificado_dias: int = 30                    # certificado que vence nesse prazo aparece como "renovar"
     papeis: tuple = PAPEIS                              # o que buscar: notas que a empresa TOMOU e/ou que ela PRESTOU
     smtp_host: str = os.environ.get('NFSE_SMTP_HOST', '')
     smtp_porta: int = int(os.environ.get('NFSE_SMTP_PORTA', '587') or 587)
     smtp_usuario: str = os.environ.get('NFSE_SMTP_USUARIO', '')
+    # campo novo vai por ÚLTIMO, para quem monta o Config por posição continuar com cada valor no lugar de antes
+    aviso_certificado_dias: int = 30                    # certificado que vence nesse prazo aparece como "renovar"
     # a senha do SMTP NÃO fica na configuração: é lida do ambiente na hora do envio (NFSE_SMTP_SENHA)
 
 
@@ -560,6 +561,34 @@ def assinar_enveloped(xml: str, cert: CertificadoA1, senha: str) -> str:
 # =====================================================================================================================
 # 5. CLIENTES DOS WEB SERVICES (públicos e documentados)
 # =====================================================================================================================
+def erro_de_tls(e: BaseException) -> bool:
+    """Falha de TLS (certificado do cliente recusado, cadeia do servidor desconhecida): não é passageira."""
+    return any(c.__name__ in ('SSLError', 'SSLCertVerificationError') for c in type(e).__mro__)
+
+
+def retry_after(r) -> float:
+    """Segundos pedidos no Retry-After, em qualquer das duas formas da RFC 9110 (segundos ou data HTTP); 0 se não há."""
+    valor = ((getattr(r, 'headers', None) or {}).get('Retry-After') or '').strip()
+    if not valor:
+        return 0
+    if valor.isdigit():
+        return int(valor)
+    from email.utils import parsedate_to_datetime
+    try:
+        quando = parsedate_to_datetime(valor)
+    except (TypeError, ValueError):
+        return 0
+    if quando.tzinfo is None:
+        quando = quando.replace(tzinfo=dt.timezone.utc)
+    return max(0, (quando - dt.datetime.now(dt.timezone.utc)).total_seconds())
+
+
+def trecho_da_resposta(r, limite: int = 300) -> str:
+    """O começo do corpo de uma resposta de erro, numa linha só — é onde o serviço explica a recusa."""
+    texto = (getattr(r, 'text', None) or (getattr(r, 'content', b'') or b'').decode('utf-8', 'replace')).strip()
+    return re.sub(r'\s+', ' ', texto)[:limite] or '(sem corpo)'
+
+
 class ClienteSaoPaulo:
     """Nota Paulistana — ConsultaNFeRecebidas (notas que a empresa TOMOU) e ConsultaNFeEmitidas (que ela PRESTOU),
     por período. SOAP 1.1, pedido assinado, mTLS com o A1 da empresa. A mensagem é a mesma nas duas operações
@@ -592,7 +621,7 @@ class ClienteSaoPaulo:
         return etree.tostring(env, xml_declaration=True, encoding='UTF-8')
 
     BACKOFF = (10, 30, 60)                              # s entre as tentativas quando a prefeitura falha
-    REPETE = {429, 502, 503, 504}                       # 500 só se repete quando NÃO é um SOAP Fault (ver abaixo)
+    REPETE = {408, 429, 502, 503, 504}                  # 500 só se repete quando NÃO é um SOAP Fault (ver abaixo)
 
     @classmethod
     def soapaction(cls, operacao: str) -> str:
@@ -617,20 +646,21 @@ class ClienteSaoPaulo:
             try:
                 r = sess.post(self.ENDPOINT, data=corpo, timeout=240, headers=headers)
                 status = r.status_code
-            except Exception as e:                                       # queda de rede / timeout = passageiro
-                r, status = None, f'rede: {type(e).__name__}'
+            except Exception as e:
+                if erro_de_tls(e):                                       # certificado/cadeia: repetir não resolve
+                    raise RuntimeError(f'Nota Paulistana: falha de TLS (certificado ou cadeia): {e}') from e
+                r, status = None, f'rede: {type(e).__name__}'            # queda de rede / timeout = passageiro
             if r is not None and status == 500:
                 fault = self._soap_fault(r.content)
                 if fault:
                     raise RuntimeError(f'web service de SP recusou o pedido: {fault}')
             if r is not None and status not in self.REPETE and status != 500:
-                r.raise_for_status()
+                if status >= 400:                                        # recusa definitiva: com o que SP explicou
+                    raise RuntimeError(f'web service de SP respondeu HTTP {status}: {trecho_da_resposta(r)}')
                 return r
             if tentativa == len(self.BACKOFF):
                 raise RuntimeError(f'Nota Paulistana indisponível ({status}) depois de {tentativa + 1} tentativas')
-            espera = self.BACKOFF[tentativa]
-            with contextlib.suppress(Exception):
-                espera = max(espera, int(r.headers.get('Retry-After') or 0))
+            espera = max(self.BACKOFF[tentativa], retry_after(r))
             log.warning('Nota Paulistana respondeu %s — aguardando %ds antes de tentar de novo', status, espera)
             time.sleep(espera)
 
@@ -671,8 +701,8 @@ class ClienteNacional:
     LOTE = 50
     PAUSA = 3
     BACKOFF = (15, 30, 60, 120)
-    REPETE = {429, 502, 503, 504}
-    MAX_CHAMADAS = 400                                  # teto por execução (400 × 50 = 20 mil documentos)
+    REPETE = {408, 429, 502, 503, 504}
+    MAX_CHAMADAS = 400                                  # teto de GETs por execução, novas tentativas incluídas
 
     @staticmethod
     def _decodifica(b64: str) -> str:
@@ -694,14 +724,14 @@ class ClienteNacional:
                     r = sess.get(f'{self.BASE}/DFe/{nsu + 1}', params={'lote': 'true', 'cnpjConsulta': cert.cnpj},
                                  timeout=120)
                     status = r.status_code
-                except Exception as e:                                   # queda de rede = como um 5xx
-                    r, status = None, f'rede: {e}'
+                except Exception as e:
+                    if erro_de_tls(e):                                   # certificado/cadeia: repetir não resolve
+                        raise RuntimeError(f'Sistema Nacional: falha de TLS (certificado ou cadeia): {e}') from e
+                    r, status = None, f'rede: {e}'                       # queda de rede = como um 5xx
                 if r is None or status in self.REPETE:
                     if tentativas >= len(self.BACKOFF):
                         raise RuntimeError(f'ADN indisponível ({status}) — o que já veio está salvo; tente depois')
-                    espera = self.BACKOFF[tentativas]
-                    with contextlib.suppress(Exception):
-                        espera = max(espera, int(r.headers.get('Retry-After') or 0))
+                    espera = max(self.BACKOFF[tentativas], retry_after(r))
                     log.warning('Sistema Nacional respondeu %s — aguardando %ds antes de tentar de novo', status, espera)
                     time.sleep(espera)
                     tentativas += 1
@@ -723,9 +753,10 @@ class ClienteNacional:
                 log.info('Sistema Nacional: lote até o NSU %d, %d documento(s) até agora', nsu, len(docs))
                 if len(lote) < self.LOTE:
                     break
-            else:                                                        # parou no teto, não no fim da fila
-                log.warning('Sistema Nacional: parei no limite de %d chamadas (NSU %d) e ainda há documentos — o que '
-                            'veio está salvo; a próxima execução continua deste ponto', self.MAX_CHAMADAS, nsu)
+            else:                                                        # parou no teto, sem ver o fim da fila
+                log.warning('Sistema Nacional: parei no limite de %d chamadas (NSU %d) sem chegar ao fim da fila — '
+                            'pode haver mais documentos; o que veio está salvo e a próxima execução continua deste '
+                            'ponto', self.MAX_CHAMADAS, nsu)
         return docs, nsu
 
 
