@@ -112,6 +112,7 @@ class Config:
     municipio_escrituracao_ibge: str = '3509502'        # código IBGE do município do portal de escrituração (CONFIGURÁVEL)
     pausa_entre_empresas: float = 2.0                   # gentileza com os web services
     tolerancia_iss: float = 0.01                        # R$ — diferença aceita entre ISS do portal e o calculado
+    aviso_certificado_dias: int = 30                    # certificado que vence nesse prazo aparece como "renovar"
     papeis: tuple = PAPEIS                              # o que buscar: notas que a empresa TOMOU e/ou que ela PRESTOU
     smtp_host: str = os.environ.get('NFSE_SMTP_HOST', '')
     smtp_porta: int = int(os.environ.get('NFSE_SMTP_PORTA', '587') or 587)
@@ -369,6 +370,7 @@ class ResultadoEmpresa:
     guia_emitida: bool = False
     erros: list = dataclasses.field(default_factory=list)
     notas: list = dataclasses.field(default_factory=list)   # [(Nota, situação)]
+    certificado: str = ''                               # "válido até …", "vence em … — renovar", "VENCIDO em …"
 
     def retido(self, papel: str) -> float:
         """Soma das retenções das notas ativas de um papel — o que a empresa recolhe (tomadas: só o que ela mesma
@@ -443,20 +445,62 @@ def ler_certificado(caminho: Path, senha: str) -> CertificadoA1:
     return CertificadoA1(caminho, cnpj, cn.split(':')[0], validade)
 
 
-def certificados_por_cnpj(pasta: Path, senhas: SenhaProvider, cnpjs: Iterable[str]) -> dict[str, CertificadoA1]:
-    """Varre a pasta de certificados (uma subpasta por cliente) e devolve o .pfx MAIS RECENTE e VÁLIDO de cada CNPJ."""
+def certificados_por_cnpj(pasta: Path, senhas: SenhaProvider, cnpjs: Iterable[str],
+                          vencidos: Optional[dict] = None) -> dict[str, CertificadoA1]:
+    """Varre a pasta de certificados (qualquer árvore de subpastas) e devolve, de cada CNPJ, o .pfx VÁLIDO que vence
+    por último. O CNPJ é sempre o de DENTRO do certificado; o caminho só serve para escolher a ORDEM das senhas a
+    tentar: primeiro a dos CNPJs cujos dígitos aparecem no nome do arquivo ou da pasta, e cada senha distinta uma vez
+    só. Com 150 clientes isso evita abrir cada .pfx com a senha de cada empresa (150 × 150 tentativas).
+    Em `vencidos` (opcional) ficam {CNPJ: CertificadoA1} dos que só têm certificado vencido — para o relatório
+    dizer "vencido em …" em vez de "sem certificado"."""
     desejados = {digitos(c) for c in cnpjs}
+    senha_de: dict[str, str] = {}
+    for cnpj in sorted(desejados):
+        with contextlib.suppress(LookupError):
+            senha_de[cnpj] = senhas.senha(cnpj)
+    agora = dt.datetime.now(dt.timezone.utc)
     achados: dict[str, CertificadoA1] = {}
+    ultimos_vencidos: dict[str, CertificadoA1] = {}
     for pfx in sorted(pasta.rglob('*.pfx'), key=lambda p: p.stat().st_mtime, reverse=True):
-        for cnpj in desejados - set(achados):
-            try:
-                cert = ler_certificado(pfx, senhas.senha(cnpj))
-            except Exception:                                          # senha de outro CNPJ: não é este
+        no_caminho = digitos(str(pfx.relative_to(pasta)))
+        ordem = sorted(senha_de, key=lambda c: (c not in no_caminho, c in achados, c))
+        tentadas: set[str] = set()
+        cert = None
+        for cnpj in ordem:
+            senha = senha_de[cnpj]
+            if senha in tentadas:
                 continue
-            if cert.cnpj == cnpj and cert.validade > dt.datetime.now(dt.timezone.utc):
-                achados[cnpj] = cert
+            tentadas.add(senha)
+            try:
+                cert = ler_certificado(pfx, senha)
                 break
+            except Exception:                                          # senha de outro CNPJ: tenta a próxima
+                continue
+        if cert is None or cert.cnpj not in desejados:
+            continue
+        if cert.validade <= agora:
+            atual = ultimos_vencidos.get(cert.cnpj)
+            if atual is None or cert.validade > atual.validade:
+                ultimos_vencidos[cert.cnpj] = cert
+        elif cert.cnpj not in achados or cert.validade > achados[cert.cnpj].validade:
+            achados[cert.cnpj] = cert
+    if vencidos is not None:
+        vencidos.update({c: v for c, v in ultimos_vencidos.items() if c not in achados})
     return achados
+
+
+def situacao_do_certificado(cert: Optional[CertificadoA1], vencido: Optional[CertificadoA1], aviso_dias: int,
+                            agora: Optional[dt.datetime] = None) -> str:
+    """Texto da coluna "Certificado A1" do relatório: válido, vencendo (renovar já) ou vencido."""
+    agora = agora or dt.datetime.now(dt.timezone.utc)
+    if cert is not None:
+        dias = (cert.validade - agora).days
+        if dias <= aviso_dias:
+            return f'vence em {cert.validade:%d/%m/%Y} ({dias} dia(s)) — renovar'
+        return f'válido até {cert.validade:%d/%m/%Y}'
+    if vencido is not None:
+        return f'VENCIDO em {vencido.validade:%d/%m/%Y} — renovar'
+    return 'não encontrado'
 
 
 @contextlib.contextmanager
@@ -1131,7 +1175,7 @@ def exportar_para_sistema_contabil(portal: PortalMunicipal, empresa: Empresa, co
 # =====================================================================================================================
 COLUNAS_EMPRESAS = ['Código', 'Empresa', 'CNPJ', 'Extraídas', 'Tomadas', 'Prestadas', 'Fora do município',
                     'Escrituradas agora', 'Já escrituradas', 'Guia ISS', 'Retido nas tomadas', 'Retido nas prestadas',
-                    'Pendências']
+                    'Pendências', 'Certificado A1']
 COLUNAS_NOTAS = ['Código', 'Papel', 'Fonte', 'Nº', 'Emissão', 'Prestador', 'CNPJ prestador', 'Tomador', 'CNPJ tomador',
                  'Município (IBGE)', 'Valor', 'Alíquota %', 'ISS', 'ISS retido', 'INSS retido', 'IRRF retido',
                  'PIS retido', 'COFINS retido', 'CSLL retida', 'CSRF retida', 'Total retido', 'Valor líquido',
@@ -1157,7 +1201,7 @@ def gerar_relatorio(resultados: list[ResultadoEmpresa], comp: Competencia, desti
         e = r.empresa
         emp.append([e.codigo, e.razao, e.cnpj, r.extraidas, r.tomadas, r.prestadas, r.fora_do_municipio,
                     r.escrituradas, r.ja_escrituradas, 'sim' if r.guia_emitida else '',
-                    r.retido('tomada'), r.retido('prestada'), ' | '.join(r.erros)])
+                    r.retido('tomada'), r.retido('prestada'), ' | '.join(r.erros), r.certificado])
         for n, situacao in r.notas:
             t = n.retencoes
             notas.append([e.codigo, n.papel, n.fonte, n.numero, n.emissao.strftime('%d/%m/%Y') if n.emissao else '',
@@ -1306,10 +1350,10 @@ def situacao_da_prestada(n: Nota) -> str:
 def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: SenhaProvider,
              certificados: dict[str, CertificadoA1], portal: Optional[PortalMunicipal], fontes: dict,
              extrator: Optional[Callable[[Empresa], list[Nota]]] = None,
-             resultados: Optional[list] = None) -> list[Path]:
+             resultados: Optional[list] = None, vencidos: Optional[dict] = None) -> list[Path]:
     """Roda o processo inteiro para a lista de empresas e devolve os relatórios gerados (um por responsável).
     Quem quiser o detalhe (a interface local, por exemplo) passa uma lista em `resultados`: ela é preenchida
-    com um ResultadoEmpresa por empresa."""
+    com um ResultadoEmpresa por empresa. `vencidos` é o que `certificados_por_cnpj` achou só vencido."""
     estado = EstadoRobo(cfg.pasta_estado)
     progresso = Progresso(len(empresas))
     if resultados is None:
@@ -1319,6 +1363,11 @@ def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: Se
             time.sleep(cfg.pausa_entre_empresas)
         res = ResultadoEmpresa(empresa)
         resultados.append(res)
+        cert, vencido = certificados.get(empresa.cnpj), (vencidos or {}).get(empresa.cnpj)
+        if cert or vencido or not extrator:                            # com extrator próprio (demo) não há certificado
+            res.certificado = situacao_do_certificado(cert, vencido, cfg.aviso_certificado_dias)
+            if 'renovar' in res.certificado:
+                log.warning('   %s: certificado A1 %s', empresa.razao, res.certificado)
         try:
             empresa.pasta = empresa.pasta or cfg.pasta_saida / nome_seguro(f'{empresa.codigo} - {empresa.razao}')
             pasta_comp = pasta_da_competencia(empresa.pasta, comp)
@@ -1524,11 +1573,12 @@ def main(argv=None):
     comp = Competencia.de_texto(a.competencia) if a.competencia else Competencia.anterior_a(dt.date.today())
     empresas = [e for e in carregar_empresas(a.empresas) if not a.responsavel or e.responsavel == a.responsavel]
     senhas = SenhaDoAmbiente()
-    certs = certificados_por_cnpj(a.certificados, senhas, [e.cnpj for e in empresas])
+    vencidos: dict = {}
+    certs = certificados_por_cnpj(a.certificados, senhas, [e.cnpj for e in empresas], vencidos)
     cfg = Config(pasta_saida=a.saida, pasta_estado=a.saida / '_estado', papeis=papeis_de(a.so))
     fontes = {'SP': ClienteSaoPaulo(), 'Nacional': ClienteNacional()}
     # sem um PortalMunicipal real configurado, o robô extrai, organiza, classifica e relata — e lista o que escriturar
-    for r in executar(cfg, comp, empresas, senhas, certs, portal=None, fontes=fontes):
+    for r in executar(cfg, comp, empresas, senhas, certs, portal=None, fontes=fontes, vencidos=vencidos):
         log.info('relatório: %s', r)
         enviar_por_email(cfg, os.environ.get('NFSE_EMAIL_PARA', ''), r, comp)
 

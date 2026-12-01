@@ -208,8 +208,14 @@ ignorados.
 ```
 
 **Pasta de certificados:** qualquer árvore de subpastas com arquivos `.pfx`. O robô abre cada um com a senha do
-ambiente, lê o CNPJ de dentro do certificado e usa, para cada empresa, o **mais recente ainda válido**. O nome do
-arquivo ou da pasta não é levado em conta.
+ambiente, lê o CNPJ de dentro do certificado e usa, para cada empresa, o **válido que vence por último**. O nome do
+arquivo ou da pasta nunca decide de quem é o certificado; ele só define a ordem das senhas a tentar (primeiro a do
+CNPJ que aparece no caminho, cada senha distinta uma vez só), o que evita abrir cada `.pfx` com a senha de cada
+empresa quando a carteira é grande.
+
+A aba **Empresas** do relatório tem a coluna **Certificado A1**: "válido até …", "vence em … (N dias) — renovar"
+(prazo em `Config.aviso_certificado_dias`, padrão 30) ou "VENCIDO em … — renovar", quando só há certificado vencido
+na pasta. Certificado vencendo também sai como aviso no log da execução.
 
 **Município do portal:** `Config.municipio_escrituracao_ibge` (padrão `3509502` no código) é o município do portal
 de escrituração. Só empresas desse município têm as tomadas de fora escrituradas; as outras recebem no relatório a

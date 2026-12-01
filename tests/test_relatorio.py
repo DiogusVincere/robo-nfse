@@ -18,7 +18,7 @@ COMP = suporte.COMP
 
 CABECALHO_EMPRESAS = ['Código', 'Empresa', 'CNPJ', 'Extraídas', 'Tomadas', 'Prestadas', 'Fora do município',
                       'Escrituradas agora', 'Já escrituradas', 'Guia ISS', 'Retido nas tomadas', 'Retido nas prestadas',
-                      'Pendências']
+                      'Pendências', 'Certificado A1']
 CABECALHO_NOTAS = ['Código', 'Papel', 'Fonte', 'Nº', 'Emissão', 'Prestador', 'CNPJ prestador', 'Tomador', 'CNPJ tomador',
                    'Município (IBGE)', 'Valor', 'Alíquota %', 'ISS', 'ISS retido', 'INSS retido', 'IRRF retido',
                    'PIS retido', 'COFINS retido', 'CSLL retida', 'CSRF retida', 'Total retido', 'Valor líquido',
@@ -57,7 +57,7 @@ class TestGerarRelatorio(unittest.TestCase):
             self.assertEqual(len(emp), 3)                                      # cabeçalho + 2 empresas
             # Retido nas tomadas = ISS da nota 1 (20); nas prestadas = 171,5 da nota 7 (a 8 está cancelada)
             self.assertEqual(list(emp[1]), ['100', e1.razao, e1.cnpj, 5, 3, 2, 2, 1, 1, 'sim', 20.0, 171.5,
-                                            'nota 3: ISS do portal R$ 50.00 ≠ valor × alíquota R$ 20.00'])
+                                            'nota 3: ISS do portal R$ 50.00 ≠ valor × alíquota R$ 20.00', None])
             self.assertEqual(list(emp[2])[:3], ['101', e2.razao, e2.cnpj])
             self.assertIn(emp[2][9], ('', None))                               # sem guia (célula vazia volta None)
             self.assertEqual(emp[2][12], 'RuntimeError: sem certificado A1 válido')
