@@ -221,8 +221,10 @@ class TestExecutar(Base):
         self.assertEqual(empresas['100']['Retido nas prestadas'], 171.5)
         self.assertEqual(empresas['100']['Retido nas tomadas'], 0)
         sit = {d['Nº']: d['Situação'] for d in detalhe}
-        self.assertEqual(sit, {'1': 'fora do município — escriturar no portal do tomador',
-                               '2': 'do município (não se declara)', '3': 'cancelada',
+        # empresa de Campinas sem portal: a tomada de fora vai para o arquivo de importação de Campinas — aqui, como
+        # a empresa não tem inscrição municipal cadastrada, ela fica PENDENTE (ver test_campinas.py)
+        self.assertTrue(sit.pop('1').startswith('fora do município — PENDENTE para Campinas: inscrição municipal'))
+        self.assertEqual(sit, {'2': 'do município (não se declara)', '3': 'cancelada',
                                '4': 'prestada — com retenção', '5': 'prestada', '6': 'prestada cancelada'})
         papeis = {d['Nº']: d['Papel'] for d in detalhe}
         self.assertEqual(papeis, {'1': 'tomada', '2': 'tomada', '3': 'tomada', '4': 'prestada', '5': 'prestada', '6': 'prestada'})

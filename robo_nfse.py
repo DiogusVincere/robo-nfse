@@ -118,6 +118,8 @@ class Config:
     smtp_usuario: str = os.environ.get('NFSE_SMTP_USUARIO', '')
     # campo novo vai por ÚLTIMO, para quem monta o Config por posição continuar com cada valor no lugar de antes
     aviso_certificado_dias: int = 30                    # certificado que vence nesse prazo aparece como "renovar"
+    # Campinas: tabela de equivalência código da nota → código do serviço e CNAE de Campinas (ver campinas.py)
+    tabela_servicos_campinas: Optional[Path] = None
     # a senha do SMTP NÃO fica na configuração: é lida do ambiente na hora do envio (NFSE_SMTP_SENHA)
 
 
@@ -211,6 +213,7 @@ class Empresa:
     municipio_ibge: str
     responsavel: str                                    # quem cuida da empresa no departamento fiscal
     pasta: Optional[Path] = None                        # pasta do cliente (resolvida pela seção 7)
+    inscricao_municipal: str = ''                       # vai no registro H do arquivo de importação de Campinas
 
 
 # tpRetPisCofins do leiaute nacional → quais contribuições foram retidas. Os códigos 1 e 2 são da regra ANTIGA
@@ -1382,6 +1385,38 @@ def situacao_da_prestada(n: Nota) -> str:
     return 'prestada — com retenção' if n.retencoes.tem else 'prestada'
 
 
+IBGE_CAMPINAS = '3509502'
+
+
+def importacao_campinas(cfg: Config, empresa: Empresa, comp: Competencia, fora: list[Nota], pasta_comp: Path,
+                        res: ResultadoEmpresa) -> Optional[Path]:
+    """Campinas: gera o arquivo de importação de serviços tomados (NFSe Tomador > Importação Nota Tomador) com as
+    notas de fora do município que passam nas regras do manual. As que não passam viram pendência, com o motivo.
+    Nada é enviado à prefeitura: a pessoa importa o arquivo e confere o retorno."""
+    import campinas
+    tabela = campinas.TabelaServicos(cfg.tabela_servicos_campinas or cfg.pasta_estado / 'campinas_servicos.json')
+    ceps = campinas.TiposPorCep(cfg.pasta_estado / 'campinas_cep.json')
+    arq = campinas.gerar_arquivo(fora, empresa.inscricao_municipal, empresa.cnpj, tabela, ceps=ceps)
+    destino = None
+    if arq.texto:
+        destino = pasta_comp / 'Tomados' / 'Importação Campinas' / f'IMPORTA {comp.pasta}.txt'
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_bytes(arq.texto.encode(campinas.CODIFICACAO))
+    for n, avisos in arq.incluidas:
+        res.notas.append((n, 'fora do município — no arquivo de importação de Campinas'
+                             + (f' (conferir: {"; ".join(avisos)})' if avisos else '')))
+    for n, motivos in arq.pendentes:
+        res.notas.append((n, f'fora do município — PENDENTE para Campinas: {"; ".join(motivos)}'))
+    if arq.pendentes:
+        res.erros.append(f'Campinas: {len(arq.pendentes)} nota(s) fora do arquivo de importação — ver aba Notas')
+    modelo = tabela.gravar_modelo_do_que_falta(cfg.pasta_saida / '_relatorios' / 'campinas_servicos_FALTANDO.json')
+    if modelo:
+        log.warning('   Campinas: %d código(s) de serviço sem equivalência — preencher %s', len(tabela.faltando), modelo)
+    if destino:
+        log.info('   Campinas: %d nota(s) no arquivo %s', len(arq.incluidas), destino)
+    return destino
+
+
 def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: SenhaProvider,
              certificados: dict[str, CertificadoA1], portal: Optional[PortalMunicipal], fontes: dict,
              extrator: Optional[Callable[[Empresa], list[Nota]]] = None,
@@ -1422,6 +1457,8 @@ def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: Se
             if portal and empresa.municipio_ibge == cfg.municipio_escrituracao_ibge and grupos['fora']:
                 escriturar_empresa(portal, empresa, comp, grupos['fora'], pasta_comp, estado, cfg, res)
                 exportar_para_sistema_contabil(portal, empresa, comp, pasta_comp)
+            elif empresa.municipio_ibge == IBGE_CAMPINAS and grupos['fora']:
+                importacao_campinas(cfg, empresa, comp, grupos['fora'], pasta_comp, res)
             else:
                 for n in grupos['fora']:
                     res.notas.append((n, 'fora do município — escriturar no portal do tomador'))
