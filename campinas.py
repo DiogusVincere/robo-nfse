@@ -325,7 +325,11 @@ def _sao_paulo(raiz) -> DadosNota:
 
 # --- tabela de equivalência de serviço (código e CNAE de Campinas) ---------------------------------------------------
 class TabelaServicos:
-    """JSON {"<código da nota>": {"codigo_servico": "01234", "cnae": "620150100", "descricao": "…"}}.
+    """Chaves, da mais específica para a mais geral: "<cTribNac>|<CNPJ do prestador>", "<cTribNac>",
+    "item:<item LC 116 (4 primeiros dígitos do cTribNac)>|<CNPJ>" e "item:<item LC 116>" — as duas últimas são as que
+    `aprender_de_exportacoes` monta a partir das declarações que o escritório já fez no portal.
+
+    JSON {"<código da nota>": {"codigo_servico": "01234", "cnae": "620150100", "descricao": "…"}}.
     O código da nota é o cTribNac (Nacional, 6 dígitos) ou "SP" + CodigoServico (Nota Paulistana). Pode haver
     exceção por prestador: chave "<código>|<CNPJ do prestador>" vale mais que a geral."""
 
@@ -335,7 +339,9 @@ class TabelaServicos:
         self.faltando: dict[str, str] = {}
 
     def buscar(self, d: DadosNota) -> Optional[dict]:
-        item = self.dados.get(f'{d.servico_nota}|{d.cpf_cnpj}') or self.dados.get(d.servico_nota)
+        lc = 'item:' + d.servico_nota[:4] if re.fullmatch(r'\d{6}', d.servico_nota or '') else ''
+        item = (self.dados.get(f'{d.servico_nota}|{d.cpf_cnpj}') or self.dados.get(d.servico_nota)
+                or (lc and (self.dados.get(f'{lc}|{d.cpf_cnpj}') or self.dados.get(lc))))
         valido = (item and re.fullmatch(r'\d{1,5}', str(item.get('codigo_servico', '')).strip())
                   and re.fullmatch(r'\d{9}', str(item.get('cnae', '')).strip()))
         if not valido:
@@ -516,3 +522,51 @@ def gerar_arquivo(notas: list, inscricao_municipal: str, cnpj_tomador: str, tabe
         incluidas.append((n, avisos))
     texto = '\r\n'.join(linhas) + '\r\n' if incluidas else ''
     return Arquivo(texto, incluidas, pendentes)
+
+
+# --- Aprender com o que o escritório já declarou no portal --------------------------------------------------------------
+def aprender_de_exportacoes(arquivos) -> tuple[dict, dict, list]:
+    """Lê os "exportacao_nota*.xml" exportados do portal de Campinas (NFS-e Tomador já declaradas pela equipe) e
+    devolve (tabela, inscricoes, avisos):
+      tabela      {"item:<LC>|<CNPJ prestador>": {...}, "item:<LC>": {...}} com codigo_servico (ItemListaServico) e
+                  cnae (CodigoCnae). Na chave geral vale o CNAE mais usado; empate ou divergência vira aviso;
+      inscricoes  {CNPJ do tomador: inscrição municipal} (o registro H).
+    Só leitura dos arquivos."""
+    import collections
+    por_prestador, por_item, inscricoes, avisos = {}, collections.defaultdict(collections.Counter), {}, []
+    for arq in arquivos:
+        try:
+            raiz = etree.parse(str(arq), etree.XMLParser(resolve_entities=False, no_network=True)).getroot()
+        except (OSError, etree.XMLSyntaxError) as e:
+            avisos.append(f'{Path(arq).name}: XML ilegível ({e})')
+            continue
+        for nfse in (e for e in raiz.iter() if _l(e) == 'InfNfse'):
+            serv = _g(nfse, 'Servico')
+            item = re.sub(r'\D', '', _t(serv, 'ItemListaServico'))
+            cnae = re.sub(r'\D', '', _t(serv, 'CodigoCnae'))
+            prest = re.sub(r'\D', '', _t(_g(nfse, 'IdentificacaoPrestador'), 'Cnpj')
+                           or _t(_g(nfse, 'IdentificacaoPrestador'), 'Cpf'))
+            ident_tom = _g(nfse, 'IdentificacaoTomador')
+            tom = re.sub(r'\D', '', _t(ident_tom, 'Cnpj') or _t(ident_tom, 'Cpf'))
+            im = re.sub(r'\D', '', _t(ident_tom, 'InscricaoMunicipal'))
+            if tom and im:
+                inscricoes[tom] = im
+            if not (re.fullmatch(r'\d{3,4}', item) and re.fullmatch(r'\d{9}', cnae)):
+                continue
+            item = item.zfill(4)
+            entrada = {'codigo_servico': item, 'cnae': cnae, 'descricao': _t(serv, 'Discriminacao')[:80],
+                       'origem': 'aprendido das declarações no portal'}
+            if prest:
+                chave = f'item:{item}|{prest}'
+                if chave in por_prestador and por_prestador[chave]['cnae'] != cnae:
+                    avisos.append(f'{chave}: CNAEs diferentes nas declarações ({por_prestador[chave]["cnae"]} e {cnae})')
+                por_prestador.setdefault(chave, entrada)
+            por_item[item][cnae] += 1
+    tabela = dict(por_prestador)
+    for item, cnaes in por_item.items():
+        (cnae, n), *resto = cnaes.most_common()
+        if resto and resto[0][1] == n:
+            avisos.append(f'item:{item}: CNAEs empatados {dict(cnaes)} — só vale por prestador')
+            continue
+        tabela[f'item:{item}'] = {'codigo_servico': item, 'cnae': cnae, 'origem': f'mais usado ({n} de {sum(cnaes.values())})'}
+    return tabela, inscricoes, avisos

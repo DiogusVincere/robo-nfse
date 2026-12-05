@@ -248,6 +248,11 @@ por nota (`campinas.py`, tabela `CAMPOS`, posições exatas do manual).
 - **Código do serviço e CNAE de Campinas.** O XML não traz; vêm de `_estado/campinas_servicos.json`
   (`{"<cTribNac ou SP+código>": {"codigo_servico": "…", "cnae": "…"}}`, com exceção por prestador em
   `"<código>|<CNPJ>"`). O que faltar sai em `_relatorios/campinas_servicos_FALTANDO.json`, pronto para preencher.
+- **Aprender com o que já foi declarado.** `python robo_nfse.py --aprender-campinas <pasta>` lê os
+  `exportacao_nota*.xml` exportados do portal de Campinas (as NFS-e Tomador que a equipe já declarou à mão) e monta
+  a tabela pelo item da LC 116 (`item:<4 primeiros dígitos do cTribNac>`, por prestador e geral, com o CNAE mais
+  usado) e a lista de inscrições municipais dos tomadores (`_estado/campinas_inscricoes.json`, usada quando o
+  `empresas.json` não traz a inscrição). O que foi cadastrado à mão na tabela vale mais que o aprendido.
 - **Tipo do logradouro.** Quando a nota traz só o nome da rua, o tipo sai do CEP (consulta pública ao ViaCEP, uma
   vez por CEP, com cache em `_estado/campinas_cep.json`).
 - **Inscrição municipal** do tomador: campo `inscricao_municipal` no `empresas.json`. Sem ela, a empresa continua
@@ -327,7 +332,7 @@ certificado A1 da empresa (mTLS) — hoje não existe acesso por procuração do
 python -m unittest discover -s tests -v
 ```
 
-154 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
+155 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
 
 | Arquivo | Cobre |
 |---|---|

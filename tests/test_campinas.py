@@ -230,6 +230,33 @@ class TestArquivo(unittest.TestCase):
                              {'170101': {'codigo_servico': '', 'cnae': '', 'descricao': 'Suporte técnico em informática'}})
 
 
+class TestAprender(unittest.TestCase):
+    EXPORT = """<ListaNotaFiscal>{}</ListaNotaFiscal>"""
+    NFSE = ("<Nfse><InfNfse><Numero>{n}</Numero><Servico><ItemListaServico>{item}</ItemListaServico>"
+            "<CodigoCnae>{cnae}</CodigoCnae><Discriminacao>Servico {n}</Discriminacao></Servico><PrestadorServico>"
+            "<IdentificacaoPrestador><Cnpj>{prest}</Cnpj></IdentificacaoPrestador></PrestadorServico><TomadorServico>"
+            "<IdentificacaoTomador><CpfCnpj><Cnpj>{tom}</Cnpj></CpfCnpj><InscricaoMunicipal>{im}</InscricaoMunicipal>"
+            "</IdentificacaoTomador></TomadorServico></InfNfse></Nfse>")
+
+    def test_aprende_tabela_e_inscricoes_e_a_tabela_usa_o_item(self):
+        notas = [self.NFSE.format(n=1, item='0107', cnae='620150100', prest=CNPJ_PREST, tom=suporte.CNPJ_A, im='123456'),
+                 self.NFSE.format(n=2, item='0107', cnae='620150100', prest='22333444000181', tom=suporte.CNPJ_A, im='123456'),
+                 self.NFSE.format(n=3, item='0107', cnae='631190000', prest='33444555000107', tom=suporte.CNPJ_B, im='999'),
+                 self.NFSE.format(n=4, item='1701', cnae='731170000', prest=CNPJ_PREST, tom=suporte.CNPJ_B, im='999')]
+        with tempfile.TemporaryDirectory() as tmp:
+            arq = Path(tmp) / 'exportacao_nota (1).xml'
+            arq.write_text(self.EXPORT.format(''.join(notas)), 'utf-8')
+            (Path(tmp) / 'ruim.xml').write_text('<quebrado', 'utf-8')
+            tabela, inscricoes, avisos = campinas.aprender_de_exportacoes([arq, Path(tmp) / 'ruim.xml'])
+        self.assertEqual(inscricoes, {suporte.CNPJ_A: '123456', suporte.CNPJ_B: '999'})
+        self.assertEqual(tabela['item:0107']['cnae'], '620150100')                # mais usado (2 de 3)
+        self.assertEqual(tabela['item:0107|33444555000107']['cnae'], '631190000')
+        self.assertTrue(any('ilegível' in a for a in avisos))
+        tab = _Tabela(tabela)
+        d = campinas.dados_da_nota(xml_nacional(ctrib='010701'))                   # cTribNac 010701 → item 0107
+        self.assertEqual(tab.buscar(d)['codigo_servico'], '0107')
+
+
 class TestIntegracao(unittest.TestCase):
     def test_executar_gera_o_arquivo_na_pasta_do_mes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,8 +264,8 @@ class TestIntegracao(unittest.TestCase):
             (raiz / 'estado').mkdir()
             (raiz / 'estado' / 'campinas_servicos.json').write_text(json.dumps(TABELA), 'utf-8')
             cfg = robo.Config(pasta_saida=raiz, pasta_estado=raiz / 'estado', pausa_entre_empresas=0)
-            emp = suporte.empresa()
-            emp.inscricao_municipal = '987654'
+            emp = suporte.empresa()                                              # sem IM no cadastro:
+            (raiz / 'estado' / 'campinas_inscricoes.json').write_text(json.dumps({emp.cnpj: '987654'}), 'utf-8')
             comp = robo.Competencia(2026, 10)
             n = nota(xml_nacional())
             n.competencia, n.emissao = comp, dt.date(2026, 10, 15)
