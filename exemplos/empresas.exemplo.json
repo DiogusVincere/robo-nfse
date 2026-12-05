@@ -4,28 +4,32 @@
     "razao": "Empresa Exemplo A Ltda",
     "cnpj": "15881399000134",
     "municipio_ibge": "3509502",
-    "responsavel": "Analista 1"
+    "responsavel": "Analista 1",
+    "inscricao_municipal": "000000"
   },
   {
     "codigo": "101",
     "razao": "Empresa Exemplo B Ltda",
     "cnpj": "86987973000181",
     "municipio_ibge": "3509502",
-    "responsavel": "Analista 2"
+    "responsavel": "Analista 2",
+    "inscricao_municipal": "000000"
   },
   {
     "codigo": "102",
     "razao": "Empresa Exemplo C Ltda",
     "cnpj": "09114170000171",
     "municipio_ibge": "3509502",
-    "responsavel": "Analista 1"
+    "responsavel": "Analista 1",
+    "inscricao_municipal": "000000"
   },
   {
     "codigo": "103",
     "razao": "Empresa Exemplo D Ltda",
     "cnpj": "75364556000166",
     "municipio_ibge": "3509502",
-    "responsavel": "Analista 2"
+    "responsavel": "Analista 2",
+    "inscricao_municipal": "000000"
   },
   {
     "codigo": "104",

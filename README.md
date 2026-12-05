@@ -227,6 +227,40 @@ nota o que precisa ser escriturado. A escrituração (etapa 4) e a exportação 
 interface descrita abaixo, que no robô de produção conversa com o portal JSF de uma prefeitura e depende da
 autenticação de cada escritório.
 
+## Campinas: arquivo de importação de serviços tomados
+
+Em Campinas, todo serviço tomado de prestador de **outro município** tem de ser declarado ("NFSe Tomador"). O
+sistema da prefeitura (IMA, desde 03/2025) aceita a declaração em lote por arquivo, em **NFSe Tomador > Importação
+Nota Tomador**; o web service ABRASF de Campinas não tem operação para isso. Para empresas de Campinas (IBGE 3509502)
+sem portal configurado, o robô gera esse arquivo no **layout oficial** ("Layout de importação de Serviços Tomados",
+IMA): texto de largura fixa, registro `H` com a inscrição municipal do tomador e um registro `T` de 2.955 posições
+por nota (`campinas.py`, tabela `CAMPOS`, posições exatas do manual).
+
+```
+<cliente>/NFE/<ano>/<MM-AAAA>/Tomados/Importação Campinas/IMPORTA MM-AAAA.txt
+```
+
+- **Pré-validação.** Antes de pôr uma nota no arquivo, o robô confere as regras do manual que dá para conferir sem
+  o portal: CPF/CNPJ do prestador, datas (emissão até o mês atual, competência ≤ emissão), município de fora,
+  alíquota entre 2% e 5%, base ≤ valor, descontos + retenções + ISS retido ≤ valor, nota repetida, exigibilidade ×
+  tipo de recolhimento (imunidade/exportação → NAP). A nota que não passa **não entra**: aparece na aba Notas como
+  "PENDENTE para Campinas", com o motivo e o número do erro do manual.
+- **Código do serviço e CNAE de Campinas.** O XML não traz; vêm de `_estado/campinas_servicos.json`
+  (`{"<cTribNac ou SP+código>": {"codigo_servico": "…", "cnae": "…"}}`, com exceção por prestador em
+  `"<código>|<CNPJ>"`). O que faltar sai em `_relatorios/campinas_servicos_FALTANDO.json`, pronto para preencher.
+- **Tipo do logradouro.** Quando a nota traz só o nome da rua, o tipo sai do CEP (consulta pública ao ViaCEP, uma
+  vez por CEP, com cache em `_estado/campinas_cep.json`).
+- **Inscrição municipal** do tomador: campo `inscricao_municipal` no `empresas.json`. Sem ela, a empresa continua
+  com a lista "escriturar no portal do tomador" (sem arquivo). "De fora" é sempre em relação a Campinas.
+- O arquivo é gravado de forma atômica; se uma execução não tiver nenhuma nota apta, o arquivo antigo do mês é
+  removido. ISS retido pelo **intermediário** (tpRetISSQN 3) não vai no arquivo: fica pendente para declarar à mão.
+- **Nada é enviado à prefeitura.** A pessoa importa o arquivo, confere o retorno ("Gravado com sucesso" /
+  "Consistido com ocorrência") e emite a guia do ISS retido em **Guia > Emissão de Guia** (tipo "Retido na Fonte").
+  No sistema novo de Campinas não há encerramento mensal: o ISS é apurado à medida que as notas entram.
+- **A conferir na primeira importação real:** codificação do arquivo (cp1252), o preenchimento de valores (à
+  esquerda com espaços, como o manual descreve) e a alíquota nas notas retidas de prestador fora do Simples (o
+  manual diz que, nesse caso, ela é definida pela prefeitura).
+
 ## Arquitetura
 
 O arquivo tem 14 seções, em ordem de dependência. No robô de produção cada uma é um módulo:
@@ -293,10 +327,11 @@ certificado A1 da empresa (mTLS) — hoje não existe acesso por procuração do
 python -m unittest discover -s tests -v
 ```
 
-137 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
+154 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
 
 | Arquivo | Cobre |
 |---|---|
+| `test_campinas.py` | Arquivo de importação de Campinas: as 2.955 posições sem buraco, cada campo na posição do manual, valores/alíquota/logradouro, regras que tiram a nota do arquivo (CNPJ, município, alíquota, datas, repetida, soma > valor), retido × prefeitura, imunidade = NAP, CSRF em outras retenções, tabela de serviços por prestador e o modelo do que falta, tipo do logradouro pelo CEP com cache, integração com `executar` |
 | `test_clientes.py` | Novas tentativas da Nota Paulistana (rede, 408, 429/5xx, `Retry-After` em segundos ou data HTTP, SOAP Fault e 403 sem repetir e com o corpo da recusa, erro de TLS sem esperar, desistência), `Config` montado por posição e o aviso do Nacional quando para no teto de chamadas com documentos pendentes |
 | `test_utilitarios.py` | `Competencia` (os três formatos de texto, mês anterior, fim de fevereiro, pasta), `para_float` (pt-BR e en), `nome_seguro`, `digitos`, `local`/`grupo`, `cnpj_ficticio` (dígitos verificadores) |
 | `test_leitura_xml.py` | `nota_de_sp` e `nota_nacional` com XMLs sintéticos (alíquota 0.05 → 5%, `dhProc` antes de `dhEmi`, chave pelo `Id` NFS…, papel pelo CNPJ da empresa, prestador em `infDPS/prest` quando `tpEmit` é 2 ou 3); **as retenções**: SP antes e depois de 14/05/2026, Nacional com os códigos 0–9 do `tpRetPisCofins` (soma pela NT 007, um tributo só, regra antiga, só CSLL), ISS pelo intermediário, `vTotalRet` divergente vira "conferir", `vLiq`; `Nota.__post_init__`; `chaves_canceladas` (só os eventos 101101, 105102, 105104 e 305101 cancelam; confirmação e rejeição não), `renumerar_xml`, montagem do pedido SOAP e dos envelopes das duas operações, decodificação base64/gzip |
