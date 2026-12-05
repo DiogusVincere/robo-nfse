@@ -226,7 +226,8 @@ class TestArquivo(unittest.TestCase):
             outro = campinas.dados_da_nota(xml_nacional(ctrib='170101'))
             self.assertIsNone(tab.buscar(outro))
             modelo = tab.gravar_modelo_do_que_falta(Path(tmp) / 'faltando.json')
-            self.assertEqual(list(json.loads(modelo.read_text('utf-8'))), ['170101'])
+            self.assertEqual(json.loads(modelo.read_text('utf-8')),
+                             {'170101': {'codigo_servico': '', 'cnae': '', 'descricao': 'Suporte técnico em informática'}})
 
 
 class TestIntegracao(unittest.TestCase):
