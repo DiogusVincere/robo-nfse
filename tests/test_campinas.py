@@ -162,8 +162,47 @@ class TestArquivo(unittest.TestCase):
             self.assertEqual(len(arq.incluidas), 2)
             self.assertEqual(consultas, ['01310100'])                             # uma consulta por CEP
             self.assertEqual(json.loads((Path(tmp) / 'cep.json').read_text('utf-8')), {'01310100': 'AVENIDA'})
+            for t in arq.texto.split('\r\n')[1:3]:
+                self.assertEqual(t[243:268].strip(), 'AVENIDA')                    # o tipo vai no campo 16
+            vazio = campinas.TiposPorCep(Path(tmp) / 'cep2.json', consultar=lambda c: '')
+            self.assertEqual(vazio.tipo('13000000'), '')
+            self.assertFalse((Path(tmp) / 'cep2.json').exists())                  # resposta inútil não é guardada
+            (Path(tmp) / 'ruim.json').write_text('{quebrado', 'utf-8')
+            self.assertEqual(campinas.TiposPorCep(Path(tmp) / 'ruim.json', consultar=lambda c: 'Rua X').tipo('13000000'),
+                             'RUA')                                               # cache corrompido não derruba
             sem_rede = campinas.TiposPorCep(None, consultar=lambda c: (_ for _ in ()).throw(OSError('sem rede')))
             self.assertEqual(sem_rede.tipo('01310100'), '')
+
+    def test_intermediario_tpemit_e_data_de_emissao(self):
+        arq = campinas.gerar_arquivo([nota(xml_nacional(ret='3'))], '1', suporte.CNPJ_A, _Tabela(), HOJE)
+        self.assertIn('INTERMEDIÁRIO', ' '.join(arq.pendentes[0][1]))
+        xml = xml_nacional().replace('<dCompet>', '<tpEmit>2</tpEmit><dCompet>').replace(
+            '<prest><CNPJ>11222333000181</CNPJ>', '<prest><CNPJ>22333444000181</CNPJ>')
+        self.assertEqual(campinas.dados_da_nota(xml).cpf_cnpj, '22333444000181')      # prestador do DPS, não o emit
+        xml = xml_nacional().replace('2026-10-15T09:00', '2026-10-14T09:00')           # dhEmi ≠ dhProc
+        self.assertEqual(campinas.dados_da_nota(xml).emissao, dt.date(2026, 10, 15))   # vale o dhProc da NFS-e
+
+    def test_tabela_com_codigo_invalido_vira_pendencia(self):
+        for ruim in ({'codigo_servico': '01.07', 'cnae': '620150100'}, {'codigo_servico': '01070', 'cnae': '6201501'},
+                     {'codigo_servico': '123456', 'cnae': '620150100'}):
+            arq = campinas.gerar_arquivo([nota(xml_nacional())], '1', suporte.CNPJ_A, _Tabela({'010701': ruim}), HOJE)
+            self.assertEqual((arq.texto, len(arq.pendentes)), ('', 1), ruim)
+
+    def test_modelo_do_que_falta_acumula_e_preserva_o_preenchido(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            destino = Path(tmp) / 'faltando.json'
+            t1 = _Tabela({})
+            t1.buscar(campinas.dados_da_nota(xml_nacional(ctrib='170101')))
+            t1.gravar_modelo_do_que_falta(destino)
+            preenchido = json.loads(destino.read_text('utf-8'))
+            preenchido['170101']['codigo_servico'] = '17010'
+            destino.write_text(json.dumps(preenchido), 'utf-8')
+            t2 = _Tabela({})                                                        # outra empresa, outro código
+            t2.buscar(campinas.dados_da_nota(xml_nacional(ctrib='010501')))
+            t2.gravar_modelo_do_que_falta(destino)
+            modelo = json.loads(destino.read_text('utf-8'))
+            self.assertEqual(sorted(modelo), ['010501', '170101'])
+            self.assertEqual(modelo['170101']['codigo_servico'], '17010')
 
     def test_sem_inscricao_municipal(self):
         arq = campinas.gerar_arquivo([nota(xml_nacional())], '', suporte.CNPJ_A, _Tabela(), HOJE)
@@ -205,7 +244,15 @@ class TestIntegracao(unittest.TestCase):
             robo.executar(cfg, comp, [emp], robo.SenhaDoAmbiente(), {}, None, {}, extrator=lambda e: [n])
             arquivo = next(raiz.rglob('IMPORTA 10-2026.txt'))
             self.assertEqual(arquivo.parent.name, 'Importação Campinas')
-            self.assertTrue(arquivo.read_bytes().startswith(b'H987654'))
+            linhas = arquivo.read_bytes().decode(campinas.CODIFICACAO).split('\r\n')
+            self.assertTrue(linhas[0].startswith('H987654'))
+            self.assertEqual([len(l) for l in linhas if l], [31, 2955])           # H + 1 registro T
+            self.assertEqual(linhas[1][41:55], CNPJ_PREST)
+            # execução seguinte sem nenhuma nota apta: o arquivo antigo não pode ficar
+            n2 = nota(xml_nacional(cnpj='11111111111111'))
+            n2.competencia, n2.emissao = comp, dt.date(2026, 10, 15)
+            robo.executar(cfg, comp, [emp], robo.SenhaDoAmbiente(), {}, None, {}, extrator=lambda e: [n2])
+            self.assertFalse(arquivo.exists())
 
 
 if __name__ == '__main__':

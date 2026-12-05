@@ -186,9 +186,11 @@ class DadosNota:
     base: Decimal
     aliquota: Decimal
     iss: Decimal
-    retido: bool
+    retido: bool                                        # retido pelo TOMADOR (tpRetISSQN 2 / ISSRetido)
     imune_isento: str                                   # '' ou o motivo (imunidade/isenção/exportação…)
     discriminacao: str
+    retido_intermediario: bool = False                  # tpRetISSQN 3: quem reteve foi o intermediário
+    avisos: list = dataclasses.field(default_factory=list)
 
 
 def _separar_logradouro(texto: str) -> tuple[str, str]:
@@ -202,6 +204,14 @@ def _separar_logradouro(texto: str) -> tuple[str, str]:
     return '', t
 
 
+def gravar_atomico(destino: Path, dados: bytes) -> None:
+    """Grava num .tmp ao lado e troca de uma vez: queda no meio não deixa arquivo pela metade."""
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destino.with_name(destino.name + '.tmp')
+    tmp.write_bytes(dados)
+    tmp.replace(destino)
+
+
 class TiposPorCep:
     """Quando a nota traz só o nome da rua ("BRIG FARIA LIMA"), o tipo do logradouro sai do CEP: consulta pública
     ao ViaCEP (base dos Correios), uma vez por CEP, com cache em JSON. Só o CEP sai da máquina — é o endereço
@@ -210,7 +220,10 @@ class TiposPorCep:
 
     def __init__(self, cache: Optional[Path], consultar=None):
         self.cache = cache
-        self.dados = json.loads(cache.read_text('utf-8')) if cache and cache.exists() else {}
+        try:
+            self.dados = json.loads(cache.read_text('utf-8')) if cache and cache.exists() else {}
+        except (OSError, ValueError):                      # cache corrompido: começa de novo, não derruba o robô
+            self.dados = {}
         self.consultar = consultar or self._viacep
 
     def _viacep(self, cep: str) -> str:
@@ -222,15 +235,22 @@ class TiposPorCep:
         cep = re.sub(r'\D', '', cep or '')
         if len(cep) != 8:
             return ''
-        if cep not in self.dados:
-            try:
-                self.dados[cep] = _separar_logradouro(self.consultar(cep))[0]
-            except Exception:
-                return ''                                  # não grava no cache: tenta de novo na próxima execução
-            if self.cache:
-                self.cache.parent.mkdir(parents=True, exist_ok=True)
-                self.cache.write_text(json.dumps(self.dados, ensure_ascii=False, indent=1, sort_keys=True), 'utf-8')
-        return self.dados[cep]
+        if cep in self.dados:
+            return self.dados[cep]
+        try:
+            tipo = _separar_logradouro(self.consultar(cep))[0]
+        except Exception:
+            return ''                                      # sem rede: tenta de novo na próxima execução
+        if not tipo:
+            return ''                                      # resposta sem tipo reconhecível: não fica no cache
+        self.dados[cep] = tipo
+        if self.cache:
+            try:                                           # cache é conveniência: falha ao gravar não para nada
+                gravar_atomico(self.cache, json.dumps(self.dados, ensure_ascii=False, indent=1,
+                                                      sort_keys=True).encode('utf-8'))
+            except OSError:
+                pass
+        return tipo
 
 
 def dados_da_nota(xml: str) -> DadosNota:
@@ -242,8 +262,13 @@ def dados_da_nota(xml: str) -> DadosNota:
 
 def _nacional(raiz) -> DadosNota:
     inf, dps = _g(raiz, 'infNFSe'), _g(raiz, 'infDPS')
-    emit = _g(inf, 'emit') if inf is not None else None
-    if emit is None:
+    # tpEmit 1: o prestador emitiu (infNFSe/emit é ele). 2/3: tomador ou intermediário emitiram — o prestador está
+    # em infDPS/prest, e infNFSe/emit é quem emitiu (não pode ir como prestador para Campinas)
+    if (_t(dps, 'tpEmit') or '1') == '1':
+        emit = _g(inf, 'emit') if inf is not None else None
+        if emit is None:
+            emit = _g(dps, 'prest')
+    else:
         emit = _g(dps, 'prest')
     end = _g(emit, 'enderNac', 'end')
     tipo, lgr = _separar_logradouro(_t(end, 'xLgr'))
@@ -257,7 +282,7 @@ def _nacional(raiz) -> DadosNota:
     base = _d(_t(inf, 'vBC')) if _t(inf, 'vBC') else v_serv - deducoes - desc_inc
     return DadosNota(
         numero=_t(inf, 'nNFSe'), serie=_t(dps, 'serie'),
-        emissao=_data(_t(dps, 'dhEmi') or _t(inf, 'dhProc')), competencia=_data(_t(dps, 'dCompet')),
+        emissao=_data(_t(inf, 'dhProc') or _t(dps, 'dhEmi')), competencia=_data(_t(dps, 'dCompet')),
         cpf_cnpj=re.sub(r'\D', '', _t(emit, 'CNPJ') or _t(emit, 'CPF')), razao=_t(emit, 'xNome'),
         municipio=_t(end, 'cMun') or _t(inf, 'cLocEmi'), cep=_t(end, 'CEP'), tipo_logradouro=tipo, logradouro=lgr,
         numero_end=_t(end, 'nro'), complemento=_t(end, 'xCpl'), bairro=_t(end, 'xBairro'), uf=_t(end, 'UF'),
@@ -266,7 +291,8 @@ def _nacional(raiz) -> DadosNota:
         local_prestacao=_t(dps, 'cLocPrestacao'), valor_servico=v_serv, deducoes=deducoes, desconto_incond=desc_inc,
         desconto_cond=_d(_t(dps, 'vDescCond')), base=base,
         aliquota=_d(_t(inf, 'pAliqAplic') or _t(trib_mun, 'pAliq')), iss=_d(_t(inf, 'vISSQN')),
-        retido=_t(trib_mun, 'tpRetISSQN') in ('2', '3'),
+        retido=_t(trib_mun, 'tpRetISSQN') == '2',
+        retido_intermediario=_t(trib_mun, 'tpRetISSQN') == '3',
         imune_isento={'2': 'imunidade', '3': 'exportação', '4': 'não incidência'}.get(trib_issqn, ''),
         discriminacao=_t(dps, 'xDescServ'))
 
@@ -288,10 +314,13 @@ def _sao_paulo(raiz) -> DadosNota:
         complemento=_t(end, 'ComplementoEndereco'), bairro=_t(end, 'Bairro'), uf=_t(end, 'UF') or 'SP',
         simples='S' if opcao == '4' else 'N', mei='S' if opcao == '5' else 'N',
         servico_nota='SP' + _t(raiz, 'CodigoServico'), descricao_servico='',
-        local_prestacao=_t(end, 'Cidade') or '3550308', valor_servico=v_serv, deducoes=ded,
+        local_prestacao=_t(raiz, 'MunicipioPrestacao') or _t(end, 'Cidade') or '3550308',
+        valor_servico=v_serv, deducoes=ded,
         desconto_incond=Decimal('0'), desconto_cond=Decimal('0'), base=v_serv - ded, aliquota=aliq,
         iss=_d(_t(raiz, 'ValorISS')), retido=(_t(raiz, 'ISSRetido') or '').lower() == 'true', imune_isento='',
-        discriminacao=_t(raiz, 'Discriminacao'))
+        discriminacao=_t(raiz, 'Discriminacao'),
+        avisos=[] if _t(raiz, 'MunicipioPrestacao') else
+        ['local da prestação não veio na nota: assumido o município do prestador — conferir'])
 
 
 # --- tabela de equivalência de serviço (código e CNAE de Campinas) ---------------------------------------------------
@@ -307,18 +336,28 @@ class TabelaServicos:
 
     def buscar(self, d: DadosNota) -> Optional[dict]:
         item = self.dados.get(f'{d.servico_nota}|{d.cpf_cnpj}') or self.dados.get(d.servico_nota)
-        if not item or not item.get('codigo_servico') or not item.get('cnae'):
+        valido = (item and re.fullmatch(r'\d{1,5}', str(item.get('codigo_servico', '')).strip())
+                  and re.fullmatch(r'\d{9}', str(item.get('cnae', '')).strip()))
+        if not valido:
             self.faltando[d.servico_nota] = d.descricao_servico or d.discriminacao[:80]
             return None
         return item
 
     def gravar_modelo_do_que_falta(self, destino: Path) -> Optional[Path]:
         """Gera um JSON com as chaves que faltam (para o escritório preencher e juntar à tabela)."""
-        if not self.faltando:
+        existente = {}
+        if destino.exists():
+            try:
+                existente = json.loads(destino.read_text('utf-8'))
+            except ValueError:
+                existente = {}
+        # o que já está na tabela sai; o que o escritório já preencheu no modelo fica; o que falta agora entra
+        modelo = {k: v for k, v in existente.items() if k not in self.dados}
+        for k, desc in self.faltando.items():
+            modelo.setdefault(k, {'codigo_servico': '', 'cnae': '', 'descricao': desc})
+        if not modelo:
             return None
-        modelo = {k: {'codigo_servico': '', 'cnae': '', 'descricao': v} for k, v in sorted(self.faltando.items())}
-        destino.parent.mkdir(parents=True, exist_ok=True)
-        destino.write_text(json.dumps(modelo, ensure_ascii=False, indent=1), 'utf-8')
+        gravar_atomico(destino, json.dumps(dict(sorted(modelo.items())), ensure_ascii=False, indent=1).encode('utf-8'))
         return destino
 
 
@@ -392,8 +431,11 @@ def registro_t(d: DadosNota, servico: dict, cnpj_tomador: str, hoje: dt.date) ->
             p.append(f'alíquota {d.aliquota}% fora do intervalo de 2% a 5% (72)')
         if exig == '1' and iss <= 0 and recol == 'RPP':
             p.append('ISS da nota zerado com recolhimento pelo prestador (54) — conferir')
+    if d.retido_intermediario:
+        p.append('ISS retido pelo INTERMEDIÁRIO (tpRetISSQN 3): não é retenção do tomador — declarar à mão')
     if not servico:
-        p.append(f'código do serviço/CNAE de Campinas não cadastrado na tabela para "{d.servico_nota}" (36/38/40)')
+        p.append(f'código do serviço/CNAE de Campinas não cadastrado (ou inválido) na tabela para '
+                 f'"{d.servico_nota}" (36/38/40)')
     if p:
         return None, p
     uf_prest = UF_POR_CODIGO.get((d.local_prestacao or d.municipio)[:2], '')
@@ -457,7 +499,7 @@ def gerar_arquivo(notas: list, inscricao_municipal: str, cnpj_tomador: str, tabe
         if campos is None:
             pendentes.append((n, motivos))
             continue
-        avisos = completar_retencoes(campos, n.retencoes)
+        avisos = list(d.avisos) + completar_retencoes(campos, n.retencoes)
         soma = sum(Decimal(campos[k].strip() or '0') for k in ('desconto_incond', 'desconto_cond', 'pis', 'cofins',
                                                                 'inss', 'ir', 'csll', 'outras'))
         if campos['tipo_recolhimento'] == 'RNF':

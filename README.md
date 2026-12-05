@@ -250,7 +250,10 @@ por nota (`campinas.py`, tabela `CAMPOS`, posições exatas do manual).
   `"<código>|<CNPJ>"`). O que faltar sai em `_relatorios/campinas_servicos_FALTANDO.json`, pronto para preencher.
 - **Tipo do logradouro.** Quando a nota traz só o nome da rua, o tipo sai do CEP (consulta pública ao ViaCEP, uma
   vez por CEP, com cache em `_estado/campinas_cep.json`).
-- **Inscrição municipal** do tomador: campo `inscricao_municipal` no `empresas.json`.
+- **Inscrição municipal** do tomador: campo `inscricao_municipal` no `empresas.json`. Sem ela, a empresa continua
+  com a lista "escriturar no portal do tomador" (sem arquivo). "De fora" é sempre em relação a Campinas.
+- O arquivo é gravado de forma atômica; se uma execução não tiver nenhuma nota apta, o arquivo antigo do mês é
+  removido. ISS retido pelo **intermediário** (tpRetISSQN 3) não vai no arquivo: fica pendente para declarar à mão.
 - **Nada é enviado à prefeitura.** A pessoa importa o arquivo, confere o retorno ("Gravado com sucesso" /
   "Consistido com ocorrência") e emite a guia do ISS retido em **Guia > Emissão de Guia** (tipo "Retido na Fonte").
   No sistema novo de Campinas não há encerramento mensal: o ISS é apurado à medida que as notas entram.
@@ -324,7 +327,7 @@ certificado A1 da empresa (mTLS) — hoje não existe acesso por procuração do
 python -m unittest discover -s tests -v
 ```
 
-151 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
+154 testes, nenhum acesso à rede, tudo em pastas temporárias (passam no Windows e no Linux). O que cobrem:
 
 | Arquivo | Cobre |
 |---|---|

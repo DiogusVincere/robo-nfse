@@ -1397,11 +1397,14 @@ def importacao_campinas(cfg: Config, empresa: Empresa, comp: Competencia, fora: 
     tabela = campinas.TabelaServicos(cfg.tabela_servicos_campinas or cfg.pasta_estado / 'campinas_servicos.json')
     ceps = campinas.TiposPorCep(cfg.pasta_estado / 'campinas_cep.json')
     arq = campinas.gerar_arquivo(fora, empresa.inscricao_municipal, empresa.cnpj, tabela, ceps=ceps)
-    destino = None
+    destino = pasta_comp / 'Tomados' / 'Importação Campinas' / f'IMPORTA {comp.pasta}.txt'
     if arq.texto:
-        destino = pasta_comp / 'Tomados' / 'Importação Campinas' / f'IMPORTA {comp.pasta}.txt'
-        destino.parent.mkdir(parents=True, exist_ok=True)
-        destino.write_bytes(arq.texto.encode(campinas.CODIFICACAO))
+        campinas.gravar_atomico(destino, arq.texto.encode(campinas.CODIFICACAO))
+    else:
+        if destino.exists():                           # arquivo de uma execução anterior não vale mais
+            destino.unlink()
+            log.info('   Campinas: arquivo anterior removido (nenhuma nota apta nesta execução)')
+        destino = None
     for n, avisos in arq.incluidas:
         res.notas.append((n, 'fora do município — no arquivo de importação de Campinas'
                              + (f' (conferir: {"; ".join(avisos)})' if avisos else '')))
@@ -1457,11 +1460,15 @@ def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: Se
             if portal and empresa.municipio_ibge == cfg.municipio_escrituracao_ibge and grupos['fora']:
                 escriturar_empresa(portal, empresa, comp, grupos['fora'], pasta_comp, estado, cfg, res)
                 exportar_para_sistema_contabil(portal, empresa, comp, pasta_comp)
-            elif empresa.municipio_ibge == IBGE_CAMPINAS and grupos['fora']:
-                importacao_campinas(cfg, empresa, comp, grupos['fora'], pasta_comp, res)
+            elif empresa.municipio_ibge == IBGE_CAMPINAS and empresa.inscricao_municipal:
+                # "de fora" é em relação a CAMPINAS, qualquer que seja o município do portal configurado
+                fora_campinas = classificar([n for n in notas if n.papel != 'prestada'], IBGE_CAMPINAS)['fora']
+                importacao_campinas(cfg, empresa, comp, fora_campinas, pasta_comp, res)
             else:
+                dica = (' (cadastre a inscrição municipal para gerar o arquivo de Campinas)'
+                        if empresa.municipio_ibge == IBGE_CAMPINAS else '')
                 for n in grupos['fora']:
-                    res.notas.append((n, 'fora do município — escriturar no portal do tomador'))
+                    res.notas.append((n, 'fora do município — escriturar no portal do tomador' + dica))
             # PRESTADAS: nada a escriturar — o que importa é o que o cliente reteve (vai para o relatório)
             prestadas = deduplicar([n for n in notas if n.papel == 'prestada'])
             res.prestadas = len(prestadas)
