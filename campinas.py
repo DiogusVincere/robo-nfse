@@ -533,7 +533,8 @@ def aprender_de_exportacoes(arquivos) -> tuple[dict, dict, list]:
       inscricoes  {CNPJ do tomador: inscrição municipal} (o registro H).
     Só leitura dos arquivos."""
     import collections
-    por_prestador, por_item, inscricoes, avisos = {}, collections.defaultdict(collections.Counter), {}, []
+    por_prestador = collections.defaultdict(collections.Counter)
+    por_item, inscricoes, avisos, descricao = collections.defaultdict(collections.Counter), {}, [], {}
     for arq in arquivos:
         try:
             raiz = etree.parse(str(arq), etree.XMLParser(resolve_entities=False, no_network=True)).getroot()
@@ -554,15 +555,17 @@ def aprender_de_exportacoes(arquivos) -> tuple[dict, dict, list]:
             if not (re.fullmatch(r'\d{3,4}', item) and re.fullmatch(r'\d{9}', cnae)):
                 continue
             item = item.zfill(4)
-            entrada = {'codigo_servico': item, 'cnae': cnae, 'descricao': _t(serv, 'Discriminacao')[:80],
-                       'origem': 'aprendido das declarações no portal'}
             if prest:
-                chave = f'item:{item}|{prest}'
-                if chave in por_prestador and por_prestador[chave]['cnae'] != cnae:
-                    avisos.append(f'{chave}: CNAEs diferentes nas declarações ({por_prestador[chave]["cnae"]} e {cnae})')
-                por_prestador.setdefault(chave, entrada)
+                por_prestador[f'item:{item}|{prest}'][cnae] += 1
+                descricao.setdefault(f'item:{item}|{prest}', _t(serv, 'Discriminacao')[:80])
             por_item[item][cnae] += 1
-    tabela = dict(por_prestador)
+    tabela = {}
+    for chave, cnaes in por_prestador.items():
+        (cnae, n), *resto = cnaes.most_common()
+        if resto:                                      # o mesmo prestador/serviço declarado com CNAEs diferentes
+            avisos.append(f'{chave}: CNAEs diferentes nas declarações {dict(cnaes)} — vale o mais usado ({cnae})')
+        tabela[chave] = {'codigo_servico': chave.split('|')[0][5:], 'cnae': cnae, 'descricao': descricao[chave],
+                         'origem': f'aprendido das declarações no portal ({n} de {sum(cnaes.values())})'}
     for item, cnaes in por_item.items():
         (cnae, n), *resto = cnaes.most_common()
         if resto and resto[0][1] == n:
