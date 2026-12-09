@@ -118,6 +118,8 @@ class Config:
     smtp_usuario: str = os.environ.get('NFSE_SMTP_USUARIO', '')
     # campo novo vai por ÚLTIMO, para quem monta o Config por posição continuar com cada valor no lugar de antes
     aviso_certificado_dias: int = 30                    # certificado que vence nesse prazo aparece como "renovar"
+    # Campinas: tabela de equivalência código da nota → código do serviço e CNAE de Campinas (ver campinas.py)
+    tabela_servicos_campinas: Optional[Path] = None
     # a senha do SMTP NÃO fica na configuração: é lida do ambiente na hora do envio (NFSE_SMTP_SENHA)
 
 
@@ -211,6 +213,7 @@ class Empresa:
     municipio_ibge: str
     responsavel: str                                    # quem cuida da empresa no departamento fiscal
     pasta: Optional[Path] = None                        # pasta do cliente (resolvida pela seção 7)
+    inscricao_municipal: str = ''                       # vai no registro H do arquivo de importação de Campinas
 
 
 # tpRetPisCofins do leiaute nacional → quais contribuições foram retidas. Os códigos 1 e 2 são da regra ANTIGA
@@ -1382,6 +1385,61 @@ def situacao_da_prestada(n: Nota) -> str:
     return 'prestada — com retenção' if n.retencoes.tem else 'prestada'
 
 
+IBGE_CAMPINAS = '3509502'
+
+
+def importacao_campinas(cfg: Config, empresa: Empresa, comp: Competencia, fora: list[Nota], pasta_comp: Path,
+                        res: ResultadoEmpresa) -> Optional[Path]:
+    """Campinas: gera o arquivo de importação de serviços tomados (NFSe Tomador > Importação Nota Tomador) com as
+    notas de fora do município que passam nas regras do manual. As que não passam viram pendência, com o motivo.
+    Nada é enviado à prefeitura: a pessoa importa o arquivo e confere o retorno."""
+    import campinas
+    tabela = campinas.TabelaServicos(cfg.tabela_servicos_campinas or cfg.pasta_estado / 'campinas_servicos.json')
+    ceps = campinas.TiposPorCep(cfg.pasta_estado / 'campinas_cep.json')
+    arq = campinas.gerar_arquivo(fora, empresa.inscricao_municipal, empresa.cnpj, tabela, ceps=ceps)
+    destino = pasta_comp / 'Tomados' / 'Importação Campinas' / f'IMPORTA {comp.pasta}.txt'
+    if arq.texto:
+        campinas.gravar_atomico(destino, arq.texto.encode(campinas.CODIFICACAO))
+    else:
+        if destino.exists():                           # arquivo de uma execução anterior não vale mais
+            destino.unlink()
+            log.info('   Campinas: arquivo anterior removido (nenhuma nota apta nesta execução)')
+        destino = None
+    for n, avisos in arq.incluidas:
+        res.notas.append((n, 'fora do município — no arquivo de importação de Campinas'
+                             + (f' (conferir: {"; ".join(avisos)})' if avisos else '')))
+    for n, motivos in arq.pendentes:
+        res.notas.append((n, f'fora do município — PENDENTE para Campinas: {"; ".join(motivos)}'))
+    if arq.pendentes:
+        res.erros.append(f'Campinas: {len(arq.pendentes)} nota(s) fora do arquivo de importação — ver aba Notas')
+    modelo = tabela.gravar_modelo_do_que_falta(cfg.pasta_saida / '_relatorios' / 'campinas_servicos_FALTANDO.json')
+    if modelo:
+        log.warning('   Campinas: %d código(s) de serviço sem equivalência — preencher %s', len(tabela.faltando), modelo)
+    if destino:
+        log.info('   Campinas: %d nota(s) no arquivo %s', len(arq.incluidas), destino)
+    return destino
+
+
+def aprender_campinas(pasta: Path, pasta_estado: Path) -> tuple[Path, Path]:
+    """Monta _estado/campinas_servicos.json a partir das declarações já feitas no portal (exportacao_nota*.xml), sem
+    apagar o que o escritório cadastrou à mão (a entrada manual vale mais), e _estado/campinas_inscricoes.json."""
+    import campinas
+    arquivos = sorted(p for p in pasta.rglob('*.xml') if p.name.lower().startswith('exportacao_nota'))
+    tabela, inscricoes, avisos = campinas.aprender_de_exportacoes(arquivos)
+    destino = pasta_estado / 'campinas_servicos.json'
+    atual = json.loads(destino.read_text('utf-8')) if destino.exists() else {}
+    novos = {k: v for k, v in tabela.items() if k not in atual}
+    campinas.gravar_atomico(destino, json.dumps({**tabela, **atual}, ensure_ascii=False, indent=1,
+                                                sort_keys=True).encode('utf-8'))
+    arq_im = pasta_estado / 'campinas_inscricoes.json'
+    campinas.gravar_atomico(arq_im, json.dumps(inscricoes, indent=1, sort_keys=True).encode('utf-8'))
+    for aviso in avisos:
+        log.warning('   %s', aviso)
+    log.info('Campinas: %d export(s) lido(s); %d equivalência(s) nova(s) em %s; %d inscrição(ões) em %s',
+             len(arquivos), len(novos), destino, len(inscricoes), arq_im)
+    return destino, arq_im
+
+
 def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: SenhaProvider,
              certificados: dict[str, CertificadoA1], portal: Optional[PortalMunicipal], fontes: dict,
              extrator: Optional[Callable[[Empresa], list[Nota]]] = None,
@@ -1391,6 +1449,8 @@ def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: Se
     com um ResultadoEmpresa por empresa. `vencidos` é o que `certificados_por_cnpj` achou só vencido."""
     estado = EstadoRobo(cfg.pasta_estado)
     progresso = Progresso(len(empresas))
+    arq_im = cfg.pasta_estado / 'campinas_inscricoes.json'          # aprendida com --aprender-campinas
+    inscricoes_campinas = json.loads(arq_im.read_text('utf-8')) if arq_im.exists() else {}
     if resultados is None:
         resultados = []
     for i, empresa in enumerate(empresas):
@@ -1422,9 +1482,17 @@ def executar(cfg: Config, comp: Competencia, empresas: list[Empresa], senhas: Se
             if portal and empresa.municipio_ibge == cfg.municipio_escrituracao_ibge and grupos['fora']:
                 escriturar_empresa(portal, empresa, comp, grupos['fora'], pasta_comp, estado, cfg, res)
                 exportar_para_sistema_contabil(portal, empresa, comp, pasta_comp)
+            elif empresa.municipio_ibge == IBGE_CAMPINAS and (empresa.inscricao_municipal or
+                                                               inscricoes_campinas.get(empresa.cnpj)):
+                empresa.inscricao_municipal = empresa.inscricao_municipal or inscricoes_campinas[empresa.cnpj]
+                # "de fora" é em relação a CAMPINAS, qualquer que seja o município do portal configurado
+                fora_campinas = classificar([n for n in notas if n.papel != 'prestada'], IBGE_CAMPINAS)['fora']
+                importacao_campinas(cfg, empresa, comp, fora_campinas, pasta_comp, res)
             else:
+                dica = (' (cadastre a inscrição municipal para gerar o arquivo de Campinas)'
+                        if empresa.municipio_ibge == IBGE_CAMPINAS else '')
                 for n in grupos['fora']:
-                    res.notas.append((n, 'fora do município — escriturar no portal do tomador'))
+                    res.notas.append((n, 'fora do município — escriturar no portal do tomador' + dica))
             # PRESTADAS: nada a escriturar — o que importa é o que o cliente reteve (vai para o relatório)
             prestadas = deduplicar([n for n in notas if n.papel == 'prestada'])
             res.prestadas = len(prestadas)
@@ -1591,9 +1659,15 @@ def main(argv=None):
                    help='abre a interface local no navegador (certificado e senha não saem desta máquina)')
     p.add_argument('--porta', type=int, default=None, help='porta da interface local (padrão: 8747)')
     p.add_argument('--sem-navegador', action='store_true', help='com --interface: sobe a página sem abrir o navegador')
+    p.add_argument('--aprender-campinas', type=Path, metavar='PASTA',
+                   help='lê os exportacao_nota*.xml do portal de Campinas (só leitura) e monta a tabela de serviços '
+                        'e a lista de inscrições municipais em <saida>/_estado')
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s', datefmt='%H:%M:%S')
 
+    if a.aprender_campinas:
+        aprender_campinas(a.aprender_campinas, a.saida / '_estado')
+        return
     if a.interface:
         from interface.servidor import iniciar, PORTA_PADRAO
         iniciar(porta=a.porta or PORTA_PADRAO, abrir_navegador=not a.sem_navegador)
